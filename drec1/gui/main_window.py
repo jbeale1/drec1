@@ -77,6 +77,14 @@ BANDS = [
     ("10 m", 28.074, 28.180), ("2 m", 144.174, 144.170),
 ]
 
+# Band limits in MHz (standard band plan), so the band box shows the band the tuning lies in
+BAND_EDGES_MHZ = {
+    "160 m": (1.800, 2.000), "80 m": (3.500, 4.000), "60 m": (5.330, 5.410),
+    "40 m": (7.000, 7.300), "30 m": (10.100, 10.150), "20 m": (14.000, 14.350),
+    "17 m": (18.068, 18.168), "15 m": (21.000, 21.450), "12 m": (24.890, 24.990),
+    "10 m": (28.000, 29.700), "2 m": (144.000, 148.000),
+}
+
 BAND_SPAN_KHZ = 3.0             # display width when a band is selected, as at startup
 
 BAND_SPAN_OVERRIDE_KHZ = {"2 m": 100.0}   # bands that need a wider display when selected
@@ -279,7 +287,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.freq_entry.requested.connect(self.tune_to)
         controls.addWidget(self.freq_entry)
         controls.addWidget(self.band_box)
-        controls.addWidget(QtWidgets.QLabel("Span:"))
         controls.addWidget(self.span_box)
         self.blue_box = QtWidgets.QComboBox()
         self.blue_box.addItem("15 s average", "avg")
@@ -345,6 +352,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_settings = QtWidgets.QPushButton("Settings  ▾")
         self.btn_settings.setMenu(self.settings_menu)
         controls.addWidget(self.btn_settings)
+        # Background: raises the colour floor so most of the background noise is one solid colour
+        self.floor_frac = 0.0
+        self.floor_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.floor_slider.setRange(0, 95)
+        self.floor_slider.setValue(0)
+        self.floor_slider.setFixedWidth(110)
+        self.floor_slider.setToolTip("Background: raise to make the background noise one solid colour")
+        self.floor_slider.valueChanged.connect(self._set_floor)
+        controls.addWidget(self.floor_slider)
         controls.addStretch(1)
         self.btn_exit = QtWidgets.QPushButton("Exit")
         controls.addWidget(self.btn_exit)
@@ -371,7 +387,6 @@ class MainWindow(QtWidgets.QMainWindow):
         # Small titles above the controls, in the top margin. Each is no wider than its control.
         self._titles = []
         for ctl, names in (
-            (self.freq_entry, ("Frequency", "Freq")),
             (self.band_box, ("Band",)),
             (self.span_box, ("Span",)),
             (self.blue_box, ("Blue trace", "Trace", "Blue")),
@@ -381,9 +396,7 @@ class MainWindow(QtWidgets.QMainWindow):
             (self.btn_rec, ("Manual", "Rec")),
             (self.btn_save, ("Save",)),
             (self.mode_btn, ("Mode",)),
-            (self.btn_marks, ("Marks",)),
-            (self.btn_calls, ("Calls",)),
-            (self.btn_settings, ("Settings",)),
+            (self.floor_slider, ("Background",)),
         ):
             label = QtWidgets.QLabel(self)
             font = label.font()
@@ -800,15 +813,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._tune_window(dial, dial * 1e3, dial * 1e3 + BAND_SPAN_KHZ)
 
     def _sync_band(self):
-        """Show the band-menu entry whose FT8 or FT4 dial matches the current frequency, or 'Band...'."""
+        """Show the band the tuning lies in, or no band (blank box) if none does."""
         f = self.tune_hz / 1e6
-        idx = 0
+        idx = -1
         for i in range(1, self.band_box.count()):
-            for d in self.band_box.itemData(i):
-                if d is not None and abs(d - f) < 1e-6:
-                    idx = i
-                    break
-            if idx:
+            lo, hi = BAND_EDGES_MHZ.get(self.band_box.itemText(i), (0.0, 0.0))
+            on_dial = any(d is not None and abs(d - f) < 1e-6 for d in self.band_box.itemData(i))
+            if on_dial or lo <= f <= hi:
+                idx = i
                 break
         self.band_box.blockSignals(True)
         self.band_box.setCurrentIndex(idx)
@@ -1104,6 +1116,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _set_iq_correct(self, on):
         self.radio.set_iq_correct(on)
         self.msg.setText(f"IQ image correction {'on' if on else 'off'}")
+
+    def _set_floor(self, value):
+        self.floor_frac = value / 100.0
+        if self.levels is not None and self.wf is not None:
+            self._compose()
 
     def _place_titles(self):
         """Put each title in the top margin, centred over its control and no wider than the control."""
@@ -1729,6 +1746,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """Build one RGBA image of waterfall + overlay and hand it to the image item."""
         lo, knee = self.levels
         top = float(self._compress(knee + HEADROOM_DB, knee))
+        lo = lo + self.floor_frac * (top - lo)      # the Background control raises the colour floor
         comp = self._compress(self.wf, knee)
         scale = max(top - lo, 1e-9)
         idx = np.clip((comp - lo) / scale * 255.0, 0, 255).astype(np.uint8)
