@@ -530,6 +530,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timer.stop()
         self.spec.viewport().removeEventFilter(self)
         self.wf_plot.viewport().removeEventFilter(self)
+        for _lbl, ctl, _names in getattr(self, "_titles", ()):
+            ctl.removeEventFilter(self)
 
     def closeEvent(self, ev):
         self.save_settings()
@@ -560,6 +562,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "peak_avg": self.blue_box.currentData(),
             "raw_power": self.act_raw.isChecked(),
             "time_average": self.act_avg.isChecked(),
+            "background_percent": self.floor_slider.value(),
             "fft_size": self.an.nfft,
         }
 
@@ -595,6 +598,9 @@ class MainWindow(QtWidgets.QMainWindow):
         avg = get("time_average", bool)
         if avg is not None:
             self.act_avg.setChecked(avg)
+        background = get("background_percent", (int, float))
+        if background is not None:
+            self.floor_slider.setValue(max(0, min(95, round(background))))
         # Entering CW, FM or WWV sets its own narrow window, so the saved window is put back last
         center, span = get("center_mhz", (int, float)), get("span_khz", (int, float))
         if center is not None and span is not None and span > 0:
@@ -1144,13 +1150,6 @@ class MainWindow(QtWidgets.QMainWindow):
         super().resizeEvent(event)
         self._place_titles()
 
-    def eventFilter(self, obj, event):
-        # A control that changes size or moves (the mode button's text changes its width) moves its title too.
-        if event.type() in (QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.Move) \
-                and any(ctl is obj for _lbl, ctl, _names in getattr(self, "_titles", ())):
-            self._place_titles()
-        return super().eventFilter(obj, event)
-
     # ---- IQ recording: armed from Settings; watches the displayed span, wherever the receiver is tuned
     def _set_iq(self, on):
         if on:
@@ -1380,8 +1379,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.show_call = on
         self.dirty = True
 
-    # ---- hover popup
+    # ---- events: title placement, and the hover popups
     def eventFilter(self, obj, ev):
+        try:
+            return self._filter_events(obj, ev)
+        except RuntimeError:
+            return False            # at exit the widgets are already deleted; there is nothing left to update
+
+    def _filter_events(self, obj, ev):
+        # A control that changes size or moves (the mode button's text changes its width) moves its title too.
+        if ev.type() in (QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.Move) \
+                and any(ctl is obj for _lbl, ctl, _names in getattr(self, "_titles", ())):
+            self._place_titles()
         if obj is self.wf_plot.viewport():
             if ev.type() == QtCore.QEvent.Type.Leave and self.pop.isVisible():
                 self.pop_hide.start()
