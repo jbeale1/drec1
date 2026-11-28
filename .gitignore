@@ -4,3 +4,10 @@
 *.TXT
 *_info.json
 *wisdom.dat
+*.pyc
+*_settings.json
+*.png
+*.out
+*.7z
+*.zip
+*.bak
