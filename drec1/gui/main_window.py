@@ -1,0 +1,1842 @@
+"""Main window: spectrum, waterfall, controls, and the mode, decoding and recording logic."""
+
+import csv
+import json
+import math
+import os
+import sys
+import threading
+import time
+from collections import deque
+from datetime import datetime
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from drec1 import VERSION
+from drec1.dsp.morse import CW_SPAN_KHZ, CwDecoder, FmDecoder, cw_line, fm_lines
+from drec1.dsp.record import AUD_RATE, AudioRecorder, IqRecorder
+from drec1.dsp.track import TRACK_CSV_FIELDS, TrackDetector, track_csv_row, track_line
+from drec1.dsp.txtest import tx_line, tx_noise_line
+from drec1.dsp.wwv import (
+    WWV_DEFAULT_MHZ,
+    WWV_FREQS_MHZ,
+    WWV_SPAN_KHZ,
+    WwvMonitor,
+    write_wwv_capture,
+    wwv_line,
+    wwv_ms,
+)
+from drec1.ft8.decode import FT8_AUDIO_MAX_SPAN, MODES, run_decode
+from drec1.ft8.messages import MY_GRID, grid_distance_miles, report_to
+from drec1.gui.decodes import DecodeBridge, DecodePopout, DecodeWindow
+from drec1.gui.fm_plot import FmLevelPlot
+from drec1.gui.stats import StatsWindow
+from drec1.gui.widgets import AudioOffsetAxis, FreqEntry, UtcSecondsAxis
+from drec1.gui.wwv_window import WwvStatsWindow
+from drec1.settings import SETTINGS_NAME
+
+
+NFFT_CHOICES = [2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144]   # Settings > FFT size
+
+HEADROOM_DB = 40.0              # colour range above the calibrated top
+
+SETTLE_S = 0.25                 # discard samples after a retune
+
+LEVELS_MIN_ROWS = 10            # waterfall rows needed before colour levels are fixed
+
+DECODE_PANE_HEIGHT = 170        # initial height of the docked decodes pane, px
+
+RATE_WINDOW_S = 15 * 60         # decode-rate window: most recent 15 minutes
+
+RATE_MIN_SPAN_S = 60.0          # below this much elapsed time the rate is shown as "--"
+
+SPEC_SNAP_PX = 10               # hover readout snaps to the highest blue-trace point this close
+
+COUNT_STRIP_W = 34              # width of the decode-count strip beside the waterfall, px
+
+COUNT_AXIS_H = 50               # height of the top and bottom axes of the waterfall column, px
+
+SPAN_PRESETS = [
+    ("1 kHz", 1.0),
+    ("3 kHz", 3.0),
+    ("6 kHz", 6.0),
+    ("12 kHz", 12.0),
+    ("20 kHz", 20.0),
+    ("100 kHz", 100.0),
+    ("350 kHz", 350.0),
+]
+
+BANDS = [
+    # (name, standard FT8 dial MHz, standard FT4 dial MHz or None); 6 m is left out
+    # because it is outside the tuning range check
+    ("160 m", 1.840, None), ("80 m", 3.573, 3.575), ("60 m", 5.357, None),
+    ("40 m", 7.074, 7.0475), ("30 m", 10.136, 10.140), ("20 m", 14.074, 14.080),
+    ("17 m", 18.100, 18.104), ("15 m", 21.074, 21.140), ("12 m", 24.915, 24.919),
+    ("10 m", 28.074, 28.180), ("2 m", 144.174, 144.170),
+]
+
+BAND_SPAN_KHZ = 3.0             # display width when a band is selected, as at startup
+
+BAND_SPAN_OVERRIDE_KHZ = {"2 m": 100.0}   # bands that need a wider display when selected
+
+MARK_RGBA_CQ = (183, 65, 14, 255)               # rust red: not a viridis colour
+
+MARK_RGBA_OTHER = (130, 130, 130, 255)
+
+SLOT_LINE_RGBA = (90, 200, 255, 255)           # slot boundary lines, drawn with Mark on
+
+NOISE_REPORT_S = 600            # noise stats are logged on UTC multiples of this
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self, an, radio, ring, low_if, title, tune_hz, disp_off, span_hz,
+                 jt9_path, shm_dir, all_txt, decode_ok, decode_start,
+                 vmin=None, vmax=None, compress=6.0):
+        super().__init__()
+        self.an, self.radio, self.ring = an, radio, ring
+        self.rate = an.rate
+        self.compress = compress
+        self.low_if = low_if
+        self.tune_hz = tune_hz          # hardware tuning frequency, Hz
+        self.disp_off = disp_off        # display centre relative to tuning, Hz
+        self.span_hz = span_hz          # display width, Hz
+        self.jt9_path = jt9_path
+        self.shm_dir = shm_dir
+        self.all_txt = all_txt
+        self.cfg_version = 0            # bumped on retune/span change
+        self.cur_slot = None            # (boundary_time, sample_index, cfg_version)
+        self.paused = False             # True: receiver stopped, display frozen
+        self.newest_wall = time.time()  # wall-clock time of the newest waterfall row (UTC axis origin)
+        self.clock_sec = -1             # whole second last shown in the UTC clock
+        self.clock_min = -1             # UTC minute last shown on the waterfall
+        self.noise_blk = 0
+        self.blue_mode = "avg"          # blue trace: "avg" (15 s average) or "peak" (peak hold)
+        self.spec_y = None              # raw-mode spectrum y range currently set, (lo, hi) dB
+        self.decoding = False
+        self.decode_times = deque()     # slot start times of decodes in the rate window
+        self.decode_t0 = None           # when decoding was switched on; None while off
+        self.mode = None                # "FT8", "FT4", or None for decoding off
+        self.manual_tuned = False       # True once the user has retuned or changed the span
+        self.wwv_on = False             # WWV timing mode: tuned to a WWV frequency, decoding off
+        self.wwv = None                 # WwvMonitor while wwv_on
+        self.cw_on = False              # CW decode mode: 3 kHz window, Morse decoding on
+        self.cw = None                  # CwDecoder or FmDecoder while cw_on
+        self.fm_plot = None             # FmLevelPlot window, shown while in FM mode
+        self.cw_kind = "CW"             # "CW" or "FM": which decoder self.cw is
+        self.cw_txt = os.path.join(os.path.dirname(os.path.abspath(all_txt)), "CW.TXT")
+        self.fm_txt = os.path.join(os.path.dirname(os.path.abspath(all_txt)), "FM.TXT")
+        self.onset_log_on = False       # write the onset CSV (debugging); set from the WWV window
+        self.wwv_mhz = WWV_DEFAULT_MHZ  # WWV frequency last chosen from the menu
+        self.track_on = False           # Track mode: one line per transmission, logged to CSV
+        self.trk = None                 # TrackDetector while track_on
+        self.trk_n = 0                  # transmissions logged in this Track session
+        self.trk_path = None            # CSV file of this Track session
+        self.trk_file = None
+        self.trk_writer = None
+        self.iq = None                  # IqRecorder while Settings > Record IQ on signal is on
+        self.aud = None                 # AudioRecorder while Settings > Record audio on signal is on
+
+        # Decode marks are drawn into the waterfall's own pixel buffer. Each mark records the
+        # sample range of its slot, so it scrolls on the same clock as the waterfall rows.
+        self.marks = []                 # [{"s0", "s1", "cq", "x0", "w"}]
+        self.show_marks = True
+        self.grids = {}                 # session: callsign -> last grid square heard from it
+        self.stats = {}                 # callsign -> running packet totals, for the Stats window
+        self.stats_mode = None          # mode the stats were gathered in: "FT8", "FT4" or None
+        self.ov = None                  # overlay codes, same shape as wf: 0 none, 1 other, 2 CQ
+        self.newest_s = None            # sample index of the newest waterfall row's start
+        self.dirty = False              # set when the image needs rebuilding
+
+        self.levels = (vmin, vmax) if (vmin is not None and vmax is not None) else None
+        self.fixed_levels = self.levels     # user-given colour range, in SNR units
+        self.rows = 0
+        self.valid_rows = 0
+        self.wf = None
+
+        self.slot_counts = []           # [{"s0", "s1", "n", "item"}] decode count per slot, for the strip
+        self.bridge = DecodeBridge()
+        self.bridge.decode.connect(self._on_decode)
+        self.bridge.status.connect(self._on_decode_status)
+        self.bridge.done.connect(self._on_decode_done)
+        self.bridge.count.connect(self._on_slot_count)
+
+        self.spec = pg.PlotWidget(title="Spectrum")
+        self.spec.setLabel("left", "SNR", units="dB")
+        self.spec.setLabel("bottom", "Frequency", units="kHz")
+        self.spec.getAxis("bottom").enableAutoSIPrefix(False)
+        self.spec.setYRange(-5, 40, padding=0)
+        self.spec.addLegend(offset=(-10, 10))
+        self.spec_curve = self.spec.plot(pen="y", name="Live")
+        self.spec_avg_curve = self.spec.plot(pen=pg.mkPen((0, 200, 255), width=2),
+                                             name="15 s average")
+
+        self.wf_plot = pg.PlotWidget(axisItems={"top": AudioOffsetAxis(),
+                                                "left": UtcSecondsAxis(lambda: self.newest_wall)})
+        self.wf_plot.setLabel("bottom", "Frequency", units="kHz")
+        self.row_s = an.hop / self.rate             # seconds per waterfall row
+        self.wf_plot.setLabel("left", "Seconds past UTC minute")
+        self.wf_plot.getAxis("bottom").enableAutoSIPrefix(False)
+        self.off_axis = self.wf_plot.getAxis("top")
+        self.wf_plot.setLabel("top", "Audio offset", units="Hz")
+        self.wf_plot.showAxis("top")
+        self.wf_plot.setXLink(self.spec)
+        self.wf_plot.setMouseEnabled(x=False, y=False)
+        self.img = pg.ImageItem()
+        self.wf_plot.addItem(self.img)
+        # UTC HH:MM sits in the empty top-left corner above the waterfall, level with the top axis labels
+        self.utc_min_lbl = QtWidgets.QLabel("----------\n--:-- UTC", self.wf_plot)
+        self.utc_min_lbl.setStyleSheet("background-color: rgba(0, 0, 0, 170); color: #e6e6e6; "
+                                       "font-family: monospace; font-weight: bold; padding: 1px 4px;")
+        self.utc_min_lbl.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.utc_min_lbl.adjustSize()
+        self.utc_min_lbl.move(6, (COUNT_AXIS_H - self.utc_min_lbl.height()) // 2)
+        self.wf_plot.getAxis("top").setHeight(COUNT_AXIS_H)
+        self.wf_plot.getAxis("bottom").setHeight(COUNT_AXIS_H)
+        # narrow strip right of the waterfall: one decode count per slot, scrolls with the rows
+        self.count_plot = pg.PlotWidget()
+        self.count_plot.setFixedWidth(COUNT_STRIP_W)
+        self.count_plot.hideAxis("left")
+        self.count_plot.hideAxis("right")
+        self.count_plot.showAxis("top")
+        self.count_plot.showAxis("bottom")
+        for name in ("top", "bottom"):
+            self.count_plot.getAxis(name).setStyle(showValues=False)
+            self.count_plot.getAxis(name).setHeight(COUNT_AXIS_H)
+        self.count_plot.setMouseEnabled(x=False, y=False)
+        self.count_plot.setMenuEnabled(False)
+        self.count_plot.hideButtons()
+        self.count_plot.setYLink(self.wf_plot)
+        self.count_plot.disableAutoRange()
+        self.count_plot.setXRange(0.0, 1.0, padding=0)
+        # spacer under the spectrum, so its frequency axis still lines up with the waterfall's
+        self.count_spacer = QtWidgets.QWidget()
+        self.count_spacer.setFixedWidth(COUNT_STRIP_W)
+        self.lut_rgba = pg.colormap.get("viridis").getLookupTable(
+            0.0, 1.0, 256, alpha=True, mode="byte")          # (256, 4) uint8
+
+        # --- controls row
+        self.btn_save = QtWidgets.QPushButton("Save  ▾")
+        self.btn_popout = QtWidgets.QPushButton("Pop out")
+        self.btn_marks = QtWidgets.QPushButton("Mark")
+        self.btn_marks.setCheckable(True)
+        self.btn_marks.setChecked(True)                 # on by default
+        self.show_marks = True
+        self.btn_calls = QtWidgets.QPushButton("Call")
+        self.btn_calls.setCheckable(True)
+        self.btn_calls.setChecked(True)                 # on by default, as Mark
+        self.show_call = True
+        # mode menu: FT8, FT4, CW, FM, Track, a WWV submenu (frequencies, timing window, capture), Off
+        self.mode_menu = QtWidgets.QMenu(self)
+        self.mode_actions = {}
+        for name in ("FT8", "FT4", "CW", "FM", "Track"):
+            a = self.mode_menu.addAction(name)
+            a.setCheckable(True)
+            a.triggered.connect(lambda _=False, n=name: self._on_mode_action(n))
+            self.mode_actions[name] = a
+        if not decode_ok:
+            for name in ("FT8", "FT4"):                 # both need jt9
+                self.mode_actions[name].setEnabled(False)
+        self.wwv_menu = self.mode_menu.addMenu("WWV")
+        self.wwv_actions = []
+        for name, mhz in WWV_FREQS_MHZ:
+            a = self.wwv_menu.addAction(f"WWV {name}")
+            a.setCheckable(True)
+            a.triggered.connect(lambda _=False, m=mhz: self._enter_wwv(m))
+            self.wwv_actions.append((mhz, a))
+        self.wwv_menu.addSeparator()
+        a_win = self.wwv_menu.addAction("Timing window...")
+        a_win.triggered.connect(self.show_wwv_stats)
+        a_cap = self.wwv_menu.addAction("Save 10 s capture")
+        a_cap.triggered.connect(self._menu_save_capture)
+        a_off = self.mode_menu.addAction("Off")
+        a_off.setCheckable(True)
+        a_off.triggered.connect(lambda _=False: self._on_mode_action("Off"))
+        self.mode_actions["Off"] = a_off
+        self.mode_btn = QtWidgets.QPushButton()
+        self.mode_btn.setMenu(self.mode_menu)
+        start = "FT8" if (decode_start and decode_ok) else "Off"
+        self._select_mode_box(start)
+        if start != "Off":
+            self.mode = start
+            self.decode_t0 = time.time()
+        self.stats_mode = self.mode
+        self.band_box = QtWidgets.QComboBox()
+        self.band_box.addItem("Band...", None)
+        for name, ft8_mhz, ft4_mhz in BANDS:
+            self.band_box.addItem(name, (ft8_mhz, ft4_mhz))
+        self.band_box.setMaxVisibleItems(self.band_box.count())     # every band shows without scrolling
+        self.band_box.currentIndexChanged.connect(self.on_band)
+        self.span_box = QtWidgets.QComboBox()
+        for name, khz in SPAN_PRESETS:
+            self.span_box.addItem(name, khz)
+        self.span_box.addItem("Max", None)
+        self._select_span(span_hz / 1e3)
+
+        controls = QtWidgets.QHBoxLayout()
+        self.freq_entry = FreqEntry()
+        self.freq_entry.requested.connect(self.tune_to)
+        controls.addWidget(self.freq_entry)
+        controls.addWidget(self.band_box)
+        controls.addWidget(QtWidgets.QLabel("Span:"))
+        controls.addWidget(self.span_box)
+        self.blue_box = QtWidgets.QComboBox()
+        self.blue_box.addItem("15 s average", "avg")
+        self.blue_box.addItem("Peak hold", "peak")
+        self.blue_box.addItem("Tx Test", "txskip")
+        self.blue_box.currentIndexChanged.connect(self._on_blue_mode)
+        controls.addWidget(self.blue_box)
+        self.btn_peak_reset = QtWidgets.QPushButton("Reset peak")
+        self.btn_peak_reset.clicked.connect(self._reset_peak)
+        controls.addWidget(self.btn_peak_reset)
+        self.btn_pause = QtWidgets.QPushButton("Pause")
+        self.btn_pause.setCheckable(True)
+        self.btn_pause.toggled.connect(self._set_paused)
+        controls.addWidget(self.btn_pause)
+        self.btn_arm = QtWidgets.QPushButton("Arm rec")
+        self.btn_arm.setCheckable(True)
+        self.btn_arm.setToolTip("Record audio when a signal appears (same as Settings > Record audio on signal)")
+        self.btn_rec = QtWidgets.QPushButton("Rec")
+        self.btn_rec.setCheckable(True)
+        self.btn_rec.setToolTip("Record audio now, until Rec is clicked again")
+        self.btn_rec.setStyleSheet("QPushButton:checked { background-color: #b03030; color: white; }")
+        controls.addWidget(self.btn_arm)
+        controls.addWidget(self.btn_rec)
+        controls.addWidget(self.btn_save)
+        controls.addWidget(self.mode_btn)
+        controls.addWidget(self.btn_marks)
+        controls.addWidget(self.btn_calls)
+        # Settings menu: display options, and the FFT size (applied in place)
+        self.settings_menu = QtWidgets.QMenu(self)
+        self.act_raw = self.settings_menu.addAction("Raw power")
+        self.act_raw.setCheckable(True)
+        self.act_raw.setChecked(True)
+        self.act_avg = self.settings_menu.addAction("Time average")
+        self.act_avg.setCheckable(True)
+        self.act_avg.setChecked(False)
+        self.an.set_avg(False)          # startup default: no time average
+        self.act_avg.toggled.connect(self.an.set_avg)
+        self.act_iqc = self.settings_menu.addAction("IQ image correction")
+        self.act_iqc.setCheckable(True)
+        has_iqc = hasattr(self.radio, "set_iq_correct")      # RTL-SDR only
+        self.act_iqc.setEnabled(has_iqc)
+        if has_iqc:
+            self.act_iqc.setChecked(self.radio.iq_correct)
+            self.act_iqc.toggled.connect(self._set_iq_correct)
+        self.settings_menu.addSeparator()
+        self.act_iq = self.settings_menu.addAction("Record IQ on signal")
+        self.act_iq.setCheckable(True)
+        self.act_iq.toggled.connect(self._set_iq)
+        self.act_aud = self.settings_menu.addAction("Record audio on signal")
+        self.act_aud.setCheckable(True)
+        self.act_aud.toggled.connect(self._set_audio)
+        self.settings_menu.addSeparator()
+        self.nfft_menu = self.settings_menu.addMenu("FFT size")
+        self.nfft_group = QtGui.QActionGroup(self)
+        self.nfft_actions = {}
+        for n in NFFT_CHOICES:
+            a = self.nfft_menu.addAction(f"{n}   bin {self.rate / n:.2f} Hz")
+            a.setCheckable(True)
+            a.setChecked(n == self.an.nfft)
+            self.nfft_group.addAction(a)
+            a.triggered.connect(lambda _=False, n=n: self._on_nfft_action(n))
+            self.nfft_actions[n] = a
+        self.btn_settings = QtWidgets.QPushButton("Settings  ▾")
+        self.btn_settings.setMenu(self.settings_menu)
+        controls.addWidget(self.btn_settings)
+        controls.addStretch(1)
+        self.btn_exit = QtWidgets.QPushButton("Exit")
+        controls.addWidget(self.btn_exit)
+
+        self.span_box.currentIndexChanged.connect(self.on_span)
+        self.save_menu = QtWidgets.QMenu(self)
+        self.save_menu.addAction("Save PNG image").triggered.connect(self.save_png)
+        self.save_menu.addAction("Save blue trace as CSV").triggered.connect(self.save_trace_csv)
+        self.btn_save.setMenu(self.save_menu)
+        self.btn_save.setToolTip("Save PNG image (Ctrl+S) or the blue trace as CSV")
+        self.save_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+S"), self)
+        self.save_shortcut.activated.connect(self.save_png)
+        self.btn_popout.clicked.connect(self.pop_out)
+        self.btn_exit.clicked.connect(self.exit_app)
+        self.btn_marks.toggled.connect(self._set_marks_visible)
+        self.btn_calls.toggled.connect(self._set_calls_visible)
+        self._sync_guard = False                                   # Arm rec and the menu item are one setting
+        self.btn_arm.toggled.connect(self._arm_toggled)
+        self.act_aud.toggled.connect(self._aud_toggled)
+        self.btn_rec.toggled.connect(self._set_rec)
+        self.act_raw.toggled.connect(self._on_raw_toggled)
+        self.spec.setLabel("left", "Power" if self.act_raw.isChecked() else "SNR", units="dB")
+
+        # Small titles above the controls, in the top margin. Each is no wider than its control.
+        self._titles = []
+        for ctl, names in (
+            (self.freq_entry, ("Frequency", "Freq")),
+            (self.band_box, ("Band",)),
+            (self.span_box, ("Span",)),
+            (self.blue_box, ("Blue trace", "Trace", "Blue")),
+            (self.btn_peak_reset, ("Peak",)),
+            (self.btn_pause, ("Display", "View")),
+            (self.btn_arm, ("Auto rec", "Arm")),
+            (self.btn_rec, ("Manual", "Rec")),
+            (self.btn_save, ("Save",)),
+            (self.mode_btn, ("Mode",)),
+            (self.btn_marks, ("Marks",)),
+            (self.btn_calls, ("Calls",)),
+            (self.btn_settings, ("Settings",)),
+        ):
+            label = QtWidgets.QLabel(self)
+            font = label.font()
+            if font.pointSizeF() > 0:
+                font.setPointSizeF(max(6.5, font.pointSizeF() - 1.0))
+            label.setFont(font)
+            label.setStyleSheet("color: #606060;")
+            label.setContentsMargins(0, 0, 0, 0)
+            label.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter | QtCore.Qt.AlignmentFlag.AlignBottom)
+            ctl.installEventFilter(self)
+            self._titles.append((label, ctl, names))
+
+        # --- one status line: radio/FFT info, transient messages, version
+        self.status = QtWidgets.QLabel()
+        self.msg = QtWidgets.QLabel()
+        self.version_label = QtWidgets.QLabel(f"v{VERSION}")
+        self.version_label.setStyleSheet("color: #808080;")
+        status_row = QtWidgets.QHBoxLayout()
+        self.rate_label = QtWidgets.QLabel()
+        self.utc_label = QtWidgets.QLabel("UTC --:--:--")
+        self.utc_label.setStyleSheet("font-family: monospace; font-weight: bold;")
+        status_row.addWidget(self.utc_label)
+        status_row.addWidget(self.status)
+        self.tx_label = QtWidgets.QLabel()
+        status_row.addWidget(self.rate_label)
+        status_row.addWidget(self.tx_label)
+        status_row.addWidget(self.msg, 1)
+        status_row.addWidget(self.version_label)
+
+        for pw in (self.spec, self.wf_plot):
+            pw.getAxis("left").setWidth(60)             # fixed left-axis width
+        self.spec.disableAutoRange(axis="y")            # stop y-autoranging from changing labels
+        self.wf_plot.disableAutoRange(axis="x")
+
+        spec_row = QtWidgets.QHBoxLayout()
+        spec_row.setContentsMargins(0, 0, 0, 0)
+        spec_row.setSpacing(0)
+        spec_row.addWidget(self.spec, 1)
+        spec_row.addWidget(self.count_spacer)
+        wf_row = QtWidgets.QHBoxLayout()
+        wf_row.setContentsMargins(0, 0, 0, 0)
+        wf_row.setSpacing(0)
+        wf_row.addWidget(self.wf_plot, 1)
+        wf_row.addWidget(self.count_plot)
+        central = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(central)
+        lay.addLayout(controls)
+        lay.addLayout(spec_row, 1)
+        lay.addLayout(wf_row, 2)
+        lay.addLayout(status_row)
+        self.setCentralWidget(central)
+        self.resize(1200 + COUNT_STRIP_W, 900)     # widened so the waterfall keeps its width
+        self._set_count_strip(self.mode is not None)
+
+        # --- decodes: docked along the bottom, or popped out into its own window
+        self.decode_pane = DecodeWindow()
+        self.decode_dock = QtWidgets.QDockWidget("FT8 decodes", self)
+        self.decode_dock.setObjectName("decodes_dock")
+        self.decode_dock.setWidget(self.decode_pane)
+        self.decode_pane.top_bar.layout().addWidget(self.btn_popout)
+        self.btn_clear_log = QtWidgets.QPushButton("Clear log")     # clears the decodes window in every mode
+        self.btn_clear_log.clicked.connect(self._clear_log)
+        self.decode_pane.top_bar.layout().addWidget(self.btn_clear_log)
+        self.chk_noise = QtWidgets.QCheckBox("Noise stats")
+        self.chk_noise.setChecked(True)
+        self.chk_noise.setVisible(False)
+        self.decode_pane.top_bar.layout().addWidget(self.chk_noise)
+        self.btn_ref_reset = QtWidgets.QPushButton("Ref reset")
+        self.btn_ref_reset.setVisible(False)
+        self.btn_ref_reset.clicked.connect(self._ref_reset)
+        self.decode_pane.top_bar.layout().addWidget(self.btn_ref_reset)
+        self.btn_check_noise = QtWidgets.QPushButton("Check Noise")
+        self.btn_check_noise.setVisible(False)
+        self.btn_check_noise.clicked.connect(self._check_noise)
+        self.decode_pane.top_bar.layout().addWidget(self.btn_check_noise)
+        self.chk_noise.toggled.connect(self._sync_check_btn)
+        self.decode_dock.setFeatures(
+            QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetClosable
+            | QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, self.decode_dock)
+        self.resizeDocks([self.decode_dock], [DECODE_PANE_HEIGHT],
+                         QtCore.Qt.Orientation.Vertical)
+
+        self.popout = DecodePopout()
+        self.popout.btn_dock.clicked.connect(self.dock_back)
+        self.popout.closed.connect(self.dock_back)
+        self.popped = False             # True while the history lives in the popout window
+
+        self.stats_win = StatsWindow(lambda: (self.stats, self.stats_mode), clear_fn=self._clear_stats)
+        self.decode_pane.btn_stats.clicked.connect(self.show_stats)
+        self.wwv_win = WwvStatsWindow(capture_fn=self.save_wwv_capture,
+                                      onset_log_fn=self.set_onset_log)
+
+        self._configure(settle=False)
+        self._refresh()
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(30)
+
+        # --- hover popup: sender's callsign while the pointer is inside a decoded signal's box
+        # Parented to the main window so the window manager treats it as this window's tooltip,
+        # not one belonging to whichever window (such as the Stats window) last had focus.
+        self.pop = QtWidgets.QLabel(self, QtCore.Qt.WindowType.ToolTip)
+        self.pop.setFont(QtGui.QFont("sans-serif", 11))
+        self.pop.setMargin(6)
+        self.pop_mark = None
+        self.pop_html = None
+        self.pop_hide = QtCore.QTimer(self)
+        self.pop_hide.setSingleShot(True)
+        self.pop_hide.setInterval(1000)                 # stays at least 1 s after the pointer leaves
+        self.pop_hide.timeout.connect(self._hide_popup)
+        self.wf_plot.scene().sigMouseMoved.connect(self._on_hover)
+        self.wf_plot.viewport().installEventFilter(self)
+
+        # --- spectrum hover readout: frequency and level of the highest blue-trace point nearby
+        self.spec_pop = QtWidgets.QLabel(self, QtCore.Qt.WindowType.ToolTip)
+        self.spec_pop.setFont(QtGui.QFont("sans-serif", 11))
+        self.spec_pop.setMargin(6)
+        self.spec_pop.setStyleSheet("background-color: rgba(0, 0, 0, 220); "
+                                    "border: 1px solid #00c8ff; color: #00c8ff;")
+        self.spec.scene().sigMouseMoved.connect(self._on_spec_hover)
+        self.spec.viewport().installEventFilter(self)
+        self.spec_marker = pg.ScatterPlotItem(symbol="o", size=12, pen=pg.mkPen("w", width=2),
+                                              brush=pg.mkBrush(0, 0, 0, 0))
+        self.spec_marker.setVisible(False)
+        self.spec.addItem(self.spec_marker)
+
+    # ---- exit: close every window, then leave app.exec() so main() releases the radio
+    def _detach_filters(self):
+        self.timer.stop()
+        self.spec.viewport().removeEventFilter(self)
+        self.wf_plot.viewport().removeEventFilter(self)
+
+    def closeEvent(self, ev):
+        self.save_settings()
+        if self.iq is not None:
+            self._iq_log(self.iq.close())
+        if self.aud is not None:
+            self._iq_log(self.aud.close())
+        self._detach_filters()
+        super().closeEvent(ev)
+
+    # ---- settings file: written on exit, read on start (load_settings and main)
+    def settings_dict(self):
+        if self.cw_on:
+            mode = self.cw_kind
+        elif self.wwv_on:
+            mode = "WWV"
+        elif self.track_on:
+            mode = "Track"
+        else:
+            mode = self.mode or "Off"
+        return {
+            "frequency_mhz": round(self.tune_hz / 1e6, 6),
+            "center_mhz": round((self.tune_hz + self.disp_off) / 1e6, 6),
+            "span_khz": round(self.span_hz / 1e3, 6),
+            "band": self.band_box.currentText(),
+            "mode": mode,
+            "wwv_mhz": self.wwv_mhz,
+            "peak_avg": self.blue_box.currentData(),
+            "raw_power": self.act_raw.isChecked(),
+            "time_average": self.act_avg.isChecked(),
+            "fft_size": self.an.nfft,
+        }
+
+    def save_settings(self):
+        path = os.path.join(os.getcwd(), SETTINGS_NAME)
+        try:
+            with open(path, "w") as f:
+                json.dump(self.settings_dict(), f, indent=2)
+        except Exception as e:
+            print(f"warning: cannot save {path} ({e})", file=sys.stderr)
+
+    def apply_settings(self, saved, decode_allowed):
+        """Restore the mode, peak/average and display settings. The saved window is kept: entering
+        a mode does not move the tuning."""
+        def get(key, typ):
+            v = saved.get(key)
+            return v if isinstance(v, typ) else None
+        self.manual_tuned = True
+        mode = get("mode", str)
+        if mode in ("FT8", "FT4") and not decode_allowed:
+            mode = "Off"
+        wwv = get("wwv_mhz", (int, float))
+        if mode == "WWV" and wwv is not None:
+            self._enter_wwv(float(wwv))
+        elif mode in ("CW", "FM", "Track", "FT8", "FT4", "Off"):
+            self._on_mode_action(mode)
+        peak = get("peak_avg", str)
+        if peak is not None and self.blue_box.findData(peak) >= 0:
+            self.blue_box.setCurrentIndex(self.blue_box.findData(peak))
+        raw = get("raw_power", bool)
+        if raw is not None:
+            self.act_raw.setChecked(raw)
+        avg = get("time_average", bool)
+        if avg is not None:
+            self.act_avg.setChecked(avg)
+        # Entering CW, FM or WWV sets its own narrow window, so the saved window is put back last
+        center, span = get("center_mhz", (int, float)), get("span_khz", (int, float))
+        if center is not None and span is not None and span > 0:
+            c_khz, half = float(center) * 1e3, float(span) / 2
+            self._tune_window(self.tune_hz / 1e6, c_khz - half, c_khz + half)
+
+    def exit_app(self):
+        self._detach_filters()
+        self.popout.close()             # re-docks the pane if it was popped out; harmless otherwise
+        self.stats_win.close()
+        self.wwv_win.close()
+        self.close()
+        QtWidgets.QApplication.quit()
+
+    # ---- decodes pane: pop out / dock back
+    def _bar_controls(self):
+        """Buttons of the decodes top bar other than Pop out, in display order."""
+        pane = self.decode_pane
+        return [pane.btn_stats, pane.btn_split, self.btn_clear_log,
+                self.chk_noise, self.btn_ref_reset, self.btn_check_noise]
+
+    def pop_out(self):
+        if not self.popped:
+            self.popout.lay.addWidget(self.decode_pane)        # moves the whole decodes window
+            # the top bar is hidden below, so every button in it moves to the popout's bar
+            for i, w in enumerate(self._bar_controls()):
+                self.popout.top.insertWidget(1 + i, w)         # after the stretch, before Dock
+            self.decode_pane.top_bar.hide()
+            self.popped = True
+            self.decode_dock.hide()
+        self.popout.show()
+        self.popout.raise_()
+        self.popout.activateWindow()
+
+    def dock_back(self):
+        if not self.popped:
+            return
+        self.decode_dock.setWidget(self.decode_pane)                 # moves the decodes window back
+        # restore the bar: Stats, Two panes, Pop out (it never left the bar), then the rest
+        bar = self.decode_pane.top_bar.layout()
+        bar.insertWidget(1, self.decode_pane.btn_stats)
+        bar.insertWidget(2, self.decode_pane.btn_split)
+        for i, w in enumerate(self._bar_controls()[2:]):
+            bar.insertWidget(4 + i, w)
+        self.decode_pane.top_bar.show()
+        self.popped = False
+        self.popout.hide()
+        self.decode_dock.show()
+        self.decode_dock.raise_()
+
+    # ---- span selection helpers
+    def _select_span(self, khz):
+        """Select the matching preset, or add a custom entry, without firing signals."""
+        self.span_box.blockSignals(True)
+        idx = None
+        for i in range(self.span_box.count()):
+            data = self.span_box.itemData(i)
+            if data is not None and abs(data - khz) < 1e-6:
+                idx = i
+                break
+        if idx is None:
+            self.span_box.addItem(f"Custom {khz:g} kHz", khz)
+            idx = self.span_box.count() - 1
+        self.span_box.setCurrentIndex(idx)
+        self.span_box.blockSignals(False)
+
+    # ---- configuration
+    def _configure(self, settle):
+        self._flush_tracks()            # a new frequency axis ends any transmission in progress
+        self.spec_y = None              # refit the spectrum axis to the new span
+        half = self.rate / 2
+        lo = max(self.disp_off - self.span_hz / 2, -half)
+        hi = min(self.disp_off + self.span_hz / 2, half)
+        self.an.configure(self.tune_hz, lo, hi, settle_s=SETTLE_S if settle else 0.0)
+        self.f0 = float(self.an.freq_khz[0])
+        self.f1 = float(self.an.freq_khz[-1])
+        self.spec_y = None
+        if self.cw is not None:
+            self.cw.set_window(self.tune_hz, lo, hi)
+        self._iq_window()
+
+    def _refresh(self):
+        self.off_axis.tune_hz = float(self.tune_hz)     # audio offset is measured from the dial
+        self.off_axis.picture = None
+        self.spec.setXRange(self.f0, self.f1, padding=0)
+        self.wf_plot.setXRange(self.f0, self.f1, padding=0)
+        self.freq_entry.set_hz(self.tune_hz)
+        self.setWindowTitle(f"{self.radio.name}  {self.tune_hz / 1e6:.6f} MHz")
+        clipped = self.span_hz > FT8_AUDIO_MAX_SPAN
+        self.status.setText(
+            f"{self.rate / 1e3:.0f} kS/s   FFT {self.an.nfft} "
+            f"(bin {self.rate / self.an.nfft:.2f} Hz, row {self.row_s * 1e3:.1f} ms)   "
+            f"{'LOW-IF' if self.low_if else 'zero-IF'}   "
+            f"Decode {self.f0:.3f}-{self.f1:.3f} kHz"
+            + (" (3.8 kHz max)" if clipped else ""))
+        if self.rows:
+            self._realloc(self.rows)
+        if self.wwv_on:
+            if self.wwv is None:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                mlog = os.path.join(os.getcwd(), f"wwv_minutes_{stamp}.csv")
+                self.wwv = WwvMonitor(self.ring, self.rate, self.tune_hz, minute_log_path=mlog)
+                if self.onset_log_on:
+                    self.wwv.start_onset_log(self._onset_log_path())
+            elif self.wwv.nominal_hz != self.tune_hz:
+                self.wwv.set_nominal(self.tune_hz)      # any retune re-references the carrier
+        self._sync_band()
+        self._sync_wwv_box()
+
+    # ---- display mode: power above background (SNR) or absolute power
+    def _on_raw_toggled(self, on):
+        self.an.raw = on
+        self.spec.setLabel("left", "Power" if on else "SNR", units="dB")
+        self.spec.setYRange(-10 if on else -5, 40, padding=0)   # fixed scale in both modes
+        self.spec_y = None
+        self.an.peak_db = None
+        self.levels = None if on else self.fixed_levels    # colour range is re-set for the new units
+        if self.rows:
+            self._realloc(self.rows)                        # history is in the other units: clear it
+
+    # ---- decode mode: FT8, FT4, WWV or off (one at a time)
+    def _on_mode_action(self, name):
+        if name == "Track":
+            self._enter_track()
+            self._select_mode_box("Track")
+            return
+        if self.track_on:
+            self._leave_track()
+        if self.wwv_on:
+            self._leave_wwv()
+        if name in ("CW", "FM"):
+            self._enter_cw(name)
+            return
+        mode = None if name == "Off" else name
+        if self.cw_on:
+            self._leave_cw()
+        if mode is not None and self.an.skip_tx:
+            self.blue_box.setCurrentIndex(self.blue_box.findData("peak"))
+        if mode != self.mode:
+            self._set_mode(mode)
+            if mode is not None and not self.manual_tuned:
+                self._shift_to(mode)
+        self._select_mode_box(name)
+
+    def _select_mode_box(self, name):
+        """Show a mode (FT8, FT4, WWV or Off) in the mode menu without firing its handler."""
+        for n, a in self.mode_actions.items():
+            a.setChecked(n == name)
+        for mhz, a in self.wwv_actions:
+            a.setChecked(name == "WWV" and abs(mhz - self.wwv_mhz) < 1e-6)
+        label = f"WWV {self.wwv_mhz:g} MHz" if name == "WWV" else name
+        self.mode_btn.setText(label + "  \u25BE")
+
+    def _menu_save_capture(self):
+        try:
+            paths = self.save_wwv_capture()
+            self.tx_label.setText("Saved " + "  ".join(os.path.basename(p) for p in paths))
+        except Exception as e:
+            self.tx_label.setText(f"Capture failed: {e}")
+
+    def _set_mode(self, mode):
+        self.mode = mode
+        self._clear_slot_counts()
+        self._set_count_strip(mode is not None)
+        if mode is not None and mode != self.stats_mode:    # Stats cover one mode at a time
+            self.stats = {}
+            self.stats_mode = mode
+            self.stats_win.mark_dirty()
+        self.cfg_version += 1           # a slot in progress under the old mode is skipped
+        self.cur_slot = None            # slot boundaries follow the new cycle length
+        self.decode_times.clear()
+        self.decode_t0 = time.time() if mode is not None else None
+        title = f"{mode} decodes" if mode else "Decodes"
+        self.decode_dock.setWindowTitle(title)
+        self.popout.setWindowTitle(title)
+        self._update_rate()
+
+    def _shift_to(self, mode):
+        """Move the tuning and display window to the normal calling frequency for this mode."""
+        m = MODES[mode]
+        self._tune_window(m["dial_mhz"], m["lo"], m["hi"])
+
+    def _tune_window(self, dial_mhz, lo_khz, hi_khz):
+        """Retune to dial_mhz and show lo_khz-hi_khz (absolute kHz). Returns False if the radio refuses."""
+        tune = round(dial_mhz * 1e6)
+        if not self.radio.set_freq(tune):
+            self.msg.setText("Tuning failed")
+            return False
+        self.tune_hz = tune
+        self.levels = self.fixed_levels     # new band: re-learn the colour range from its first rows
+        self.disp_off = round((lo_khz + hi_khz) / 2 * 1e3) - tune
+        self.span_hz = (hi_khz - lo_khz) * 1e3
+        self.cfg_version += 1
+        self._select_span(self.span_hz / 1e3)
+        self._configure(settle=True)
+        self._refresh()
+        self.msg.setText("")
+        return True
+
+    # ---- band menu
+    def on_band(self, _idx):
+        dials = self.band_box.currentData()
+        if dials is None:
+            return
+        # FT4 selected: use the FT4 segment of the band; FT8 or off: the FT8 segment
+        dial = dials[1] if self.mode == "FT4" else dials[0]
+        if dial is None:
+            self.msg.setText("No standard FT4 frequency on this band")
+            return
+        self.manual_tuned = True
+        name = self.band_box.currentText()
+        if name in BAND_SPAN_OVERRIDE_KHZ:
+            half = BAND_SPAN_OVERRIDE_KHZ[name] / 2
+            self._tune_window(dial, dial * 1e3 - half, dial * 1e3 + half)
+        else:
+            self._tune_window(dial, dial * 1e3, dial * 1e3 + BAND_SPAN_KHZ)
+
+    def _sync_band(self):
+        """Show the band-menu entry whose FT8 or FT4 dial matches the current frequency, or 'Band...'."""
+        f = self.tune_hz / 1e6
+        idx = 0
+        for i in range(1, self.band_box.count()):
+            for d in self.band_box.itemData(i):
+                if d is not None and abs(d - f) < 1e-6:
+                    idx = i
+                    break
+            if idx:
+                break
+        self.band_box.blockSignals(True)
+        self.band_box.setCurrentIndex(idx)
+        self.band_box.blockSignals(False)
+
+    # ---- decode rate
+
+    def _update_rate(self):
+        """Refresh the decodes-per-hour readout over the last 15 minutes, or since decoding started."""
+        name = self.mode or "Decode"
+        if self.decode_t0 is None:
+            self.rate_label.setText(f"   {name}: off")
+            return
+        now = time.time()
+        start = max(now - RATE_WINDOW_S, self.decode_t0)
+        while self.decode_times and self.decode_times[0] < start:
+            self.decode_times.popleft()
+        span = now - start
+        if span < RATE_MIN_SPAN_S:
+            self.rate_label.setText(f"   {name} rate: --")
+            return
+        n = len(self.decode_times)
+        basis = (f"last {RATE_WINDOW_S // 60} min" if span >= RATE_WINDOW_S
+                 else f"{span / 60:.1f} min so far")
+        self.rate_label.setText(f"   {name} rate: {n * 3600 / span:.0f}/h ({basis})")
+
+    def tune_to(self, hz):
+        self.retune(hz - self.tune_hz)
+
+    def _on_blue_mode(self, _idx):
+        self.blue_mode = self.blue_box.currentData()
+        self.an.skip_tx = self.blue_mode == "txskip"
+        self.spec.plotItem.legend.getLabel(self.spec_avg_curve).setText(self.blue_box.currentText())
+        if self.an.skip_tx:
+            self._enter_tx_mode()
+        else:
+            self._leave_tx_mode()
+
+    def _enter_tx_mode(self):
+        self.an.tx.reset_events()
+        if self.track_on:
+            self._leave_track()
+        if self.wwv_on:
+            self._leave_wwv()
+        if self.cw_on:
+            self._leave_cw()
+        self._set_mode(None)                    # Tx Test, WWV and FT8/FT4 are mutually exclusive
+        self._select_mode_box("Off")
+        self.decode_dock.setWindowTitle("Tx log")
+        self.chk_noise.setVisible(True)
+        self.btn_ref_reset.setVisible(True)
+        self.btn_check_noise.setVisible(True)
+        self._sync_check_btn(self.chk_noise.isChecked())
+        self.noise_blk = int(time.time() // NOISE_REPORT_S)
+        self.tx_label.setText("Tx Test: listening")
+
+    def _leave_tx_mode(self):
+        self.tx_label.setText("")
+        self.chk_noise.setVisible(False)
+        self.btn_ref_reset.setVisible(False)
+        self.btn_check_noise.setVisible(False)
+        self.decode_dock.setWindowTitle("Decodes")
+
+    # ---- Track mode: one decodes-pane line and one CSV row per transmission
+    def _enter_track(self):
+        if self.track_on:
+            return
+        if self.cw_on:
+            self._leave_cw()
+        if self.wwv_on:
+            self._leave_wwv()
+        if self.an.skip_tx:
+            self.blue_box.setCurrentIndex(self.blue_box.findData("peak"))
+        self._set_mode(None)
+        self.track_on = True
+        self.trk = TrackDetector()
+        self.trk_n = 0
+        self.trk_path = os.path.join(os.getcwd(), datetime.now().strftime("track_%Y%m%d_%H%M%S.csv"))
+        self.trk_file, self.trk_writer = None, None
+        try:
+            self.trk_file = open(self.trk_path, "w", newline="")
+            self.trk_writer = csv.writer(self.trk_file)
+            self.trk_writer.writerow(TRACK_CSV_FIELDS)
+        except OSError as e:
+            self.msg.setText(f"Track CSV not written: {e}")
+        self.decode_dock.setWindowTitle("Track log")
+        self.popout.setWindowTitle("Track log")
+        self._select_mode_box("Track")
+        self.rate_label.setText("")
+        self.tx_label.setText("Track: listening")
+
+    def _leave_track(self):
+        self._flush_tracks()
+        self.track_on = False
+        self.trk = None
+        if self.trk_file is not None:
+            self.trk_file.close()
+        self.trk_file, self.trk_writer = None, None
+        self.tx_label.setText("")
+        self.decode_dock.setWindowTitle("Decodes")
+        self.popout.setWindowTitle("Decodes")
+        self._update_rate()
+
+    def _flush_tracks(self):
+        if self.trk is not None:
+            self._log_tracks(self.trk.flush())
+
+    def _log_tracks(self, recs):
+        for r in recs:
+            self.decode_pane.append(track_line(r, self.an.raw), False)
+            if self.trk_writer is not None:
+                self.trk_writer.writerow(track_csv_row(r, self.an.raw))
+            self.trk_n += 1
+        if recs and self.trk_file is not None:
+            self.trk_file.flush()
+
+    def _update_wf_clock(self):
+        """Waterfall label: UTC date and minute of the newest row, the same reference as the seconds
+        axis. Only changes when rows arrive, so it stays fixed while the display is paused."""
+        minute = int(self.newest_wall // 60)
+        if minute != self.clock_min:
+            self.clock_min = minute
+            self.utc_min_lbl.setText(time.strftime("%Y-%m-%d\n%H:%M UTC", time.gmtime(minute * 60)))
+            self.utc_min_lbl.adjustSize()
+
+    def _feed_track(self, rows_db):
+        """Feed the newest display rows to the track detector. Row times are wall-clock: the newest
+        row is the centre of the newest FFT frame, and each earlier row is one row earlier."""
+        k = rows_db.shape[0]
+        newest = self.newest_wall
+        closed = []
+        for i in range(k):
+            closed.extend(self.trk.feed(rows_db[i], self.an.freq_khz,
+                                        newest - (k - 1 - i) * self.row_s))
+        self._log_tracks(closed)
+        self.tx_label.setText(f"Track: {self.trk_n} logged, {len(self.trk.active)} in progress")
+
+    # ---- CW and FM modes: Morse decoder on a 3 kHz window. CW reads on/off keying of the carrier;
+    # FM reads keying of a 400 Hz FM tone from the sidebands of the carrier.
+    def _enter_cw(self, kind="CW"):
+        if self.track_on:
+            self._leave_track()
+        if self.an.skip_tx:
+            self.blue_box.setCurrentIndex(self.blue_box.findData("peak"))
+        self._set_mode(None)
+        self.cw_on = True
+        self.cw_kind = kind
+        if kind == "FM":
+            if self.fm_plot is None:
+                self.fm_plot = FmLevelPlot()
+            self.fm_plot.show()
+        self.cw = (FmDecoder if kind == "FM" else CwDecoder)(self.ring, self.rate)
+        self.decode_dock.setWindowTitle(f"{kind} decodes")
+        self.popout.setWindowTitle(f"{kind} decodes")
+        self._select_mode_box(kind)
+        khz = self.tune_hz / 1e3
+        self._tune_window(self.tune_hz / 1e6, khz - CW_SPAN_KHZ / 2, khz + CW_SPAN_KHZ / 2)
+        self.cw.set_window(self.tune_hz, self.disp_off - self.span_hz / 2,
+                           self.disp_off + self.span_hz / 2)
+        self.rate_label.setText("")
+        self.tx_label.setText(f"{kind}: listening")
+
+    def _leave_cw(self):
+        self.cw_on = False
+        self.cw = None
+        if self.fm_plot is not None:
+            self.fm_plot.hide()
+        self.tx_label.setText("")
+        self.decode_dock.setWindowTitle("Decodes")
+        self.popout.setWindowTitle("Decodes")
+        self._update_rate()
+
+    def _on_cw(self, rec):
+        kind = rec.get("kind")
+        if kind == "char":                           # FM: a character complete while the transmission goes on
+            if self.cw_kind == "FM" and self.fm_plot is not None:
+                self.fm_plot.add_char(rec)
+            return
+        if kind == "drop":                           # the transmission was rejected: remove its characters
+            if self.fm_plot is not None:
+                self.fm_plot.remove_tx(rec["tx"])
+            return
+        if self.cw_kind == "FM":
+            lines, path, tag = fm_lines(rec), self.fm_txt, "FM"
+        else:
+            lines, path, tag = [cw_line(rec)], self.cw_txt, "CW"
+        for line in lines:
+            self.decode_pane.append(line, False)
+        if self.cw_kind == "FM" and self.fm_plot is not None:
+            self.fm_plot.add_decode(rec, self.cw.rate)
+        self.tx_label.setText(f"{tag} {rec['mhz']:.4f} MHz: {rec['text']}")
+        try:
+            with open(path, "a") as f:
+                for line in lines:
+                    f.write(line + "\n")
+        except OSError as e:
+            self.tx_label.setText(f"{tag}.TXT write failed: {e}")
+
+    # ---- WWV timing mode: tuned to a WWV frequency with decoding off; separate from Tx Test
+    def _enter_wwv(self, mhz):
+        if self.track_on:
+            self._leave_track()
+        if self.cw_on:
+            self._leave_cw()
+        if self.an.skip_tx:
+            self.blue_box.setCurrentIndex(self.blue_box.findData("peak"))
+        self._set_mode(None)
+        self.wwv_mhz = mhz
+        self.wwv_on = True
+        self.decode_dock.setWindowTitle("WWV timing")
+        self.popout.setWindowTitle("WWV timing")
+        self._select_mode_box("WWV")
+        self._tune_window(mhz, mhz * 1e3 - WWV_SPAN_KHZ / 2, mhz * 1e3 + WWV_SPAN_KHZ / 2)
+        self.rate_label.setText("")
+        self.tx_label.setText(f"WWV {mhz:.3f} MHz: listening")
+
+    def _leave_wwv(self):
+        self.wwv_on = False
+        if self.wwv is not None:
+            self.wwv.close()
+        self.wwv = None
+        self.tx_label.setText("")
+        self.decode_dock.setWindowTitle("Decodes")
+        self.popout.setWindowTitle("Decodes")
+
+    def _sync_wwv_box(self):
+        """Tick the WWV submenu entry for the tuned frequency while WWV timing is on."""
+        f = self.tune_hz / 1e6
+        for mhz, a in self.wwv_actions:
+            a.setChecked(self.wwv_on and abs(mhz - f) < 1e-6)
+
+    def _on_wwv_minute(self, rec):
+        mhz = self.tune_hz / 1e6
+        self.decode_pane.append(wwv_line(rec, mhz), False)
+        self.wwv_win.add(rec, mhz)
+        car = rec["carrier"]
+        cs = "" if car is None else f", carrier {car['hz']:+.2f} Hz, SNR {car['snr']:+.1f} dB"
+        self.tx_label.setText(f"WWV {mhz:.3f} MHz: clock {wwv_ms(rec['clock_ms'])}{cs}")
+
+    def _onset_log_path(self):
+        return os.path.join(os.getcwd(), datetime.now().strftime("wwv_onsets_%Y%m%d_%H%M%S.csv"))
+
+    def set_onset_log(self, on):
+        self.onset_log_on = bool(on)
+        if self.wwv is not None:
+            if self.onset_log_on:
+                self.wwv.start_onset_log(self._onset_log_path())
+            else:
+                self.wwv.stop_onset_log()
+
+    def save_wwv_capture(self):
+        mon = self.wwv
+        events = list(mon.recent) if mon is not None else []
+        clock = self.wwv_win.recent[-1] if self.wwv_win.recent else None
+        return write_wwv_capture(self.ring, self.rate, self.tune_hz, events=events, clock_ms=clock)
+
+    def show_wwv_stats(self):
+        self.wwv_win.show()
+        self.wwv_win.raise_()
+        self.wwv_win.activateWindow()
+
+    def _log_tx(self, r):
+        self.decode_pane.append(tx_line(r, self.an.raw), False)
+
+    def _log_noise(self, rep):
+        self.decode_pane.append(tx_noise_line(rep), False)
+
+    def _sync_check_btn(self, on):
+        self.btn_check_noise.setEnabled(bool(on))
+
+    def _ref_reset(self):
+        self.an.tx.reset_reference()
+        stamp = time.strftime("%H:%M:%S", time.gmtime())
+        self.decode_pane.append(f"{stamp} UTC  reference reset, re-measuring background", False)
+
+    def _check_noise(self):
+        rep = self.an.tx.take_noise_report(reset=False)
+        if rep is None:
+            self.decode_pane.append("noise check: reference not ready yet", False)
+            return
+        self._log_noise(rep)
+
+    def _clear_log(self):
+        """Clear button: empties the lines shown in the decodes window (the CW, Track, Tx or FT8 log).
+        Files on disk (ALL.TXT, CW.TXT, track CSV) are not touched."""
+        for view in (self.decode_pane.view, self.decode_pane.view_cq, self.decode_pane.view_other):
+            view.clear()
+
+    def _clear_stats(self):
+        """Clear button on the FT8 stats window: start the per-callsign totals again."""
+        self.stats = {}
+
+    def _set_iq_correct(self, on):
+        self.radio.set_iq_correct(on)
+        self.msg.setText(f"IQ image correction {'on' if on else 'off'}")
+
+    def _place_titles(self):
+        """Put each title in the top margin, centred over its control and no wider than the control."""
+        for label, ctl, names in getattr(self, "_titles", ()):
+            fm = QtGui.QFontMetrics(label.font())
+            w = ctl.width()
+            text = next((t for t in names if fm.horizontalAdvance(t) <= w), None)
+            if text is None:
+                text = fm.elidedText(names[-1], QtCore.Qt.TextElideMode.ElideRight, w)
+            origin = ctl.mapTo(self, QtCore.QPoint(0, 0))
+            label.setText(text)
+            label.setGeometry(origin.x(), origin.y() - fm.height() - 1, w, fm.height())
+            label.raise_()
+            label.show()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._place_titles()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_titles()
+
+    def eventFilter(self, obj, event):
+        # A control that changes size or moves (the mode button's text changes its width) moves its title too.
+        if event.type() in (QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.Move) \
+                and any(ctl is obj for _lbl, ctl, _names in getattr(self, "_titles", ())):
+            self._place_titles()
+        return super().eventFilter(obj, event)
+
+    # ---- IQ recording: armed from Settings; watches the displayed span, wherever the receiver is tuned
+    def _set_iq(self, on):
+        if on:
+            self.iq = IqRecorder(self.ring, self.rate, os.getcwd())
+            self._iq_window()
+            self.msg.setText("IQ recorder armed: waiting for a signal above the background")
+        else:
+            lines = self.iq.close() if self.iq is not None else []
+            self.iq = None
+            self._iq_log(lines)
+            self.msg.setText("IQ recorder off")
+
+    def _ensure_audio(self):
+        """Make sure the audio recorder exists. Returns an error message, or None."""
+        if self.aud is not None:
+            return None
+        ratio = self.rate / AUD_RATE
+        if abs(ratio - round(ratio)) > 1e-9:
+            return f"audio recording needs a receiver rate that is a multiple of {AUD_RATE // 1000} kHz"
+        self.aud = AudioRecorder(self.ring, self.rate, os.getcwd())
+        self._iq_window()
+        return None
+
+    def _close_audio(self, text):
+        lines = self.aud.close() if self.aud is not None else []
+        self.aud = None
+        self._iq_log(lines)
+        self.msg.setText(text)
+
+    def _arm_toggled(self, _on):
+        """Arm rec button -> Settings item. Reads the current state, not the signal's argument, and does
+        not re-enter itself: a refused start must not set the two controls back and forth."""
+        if self._sync_guard:
+            return
+        self._sync_guard = True
+        try:
+            self.act_aud.setChecked(self.btn_arm.isChecked())
+        finally:
+            self._sync_guard = False
+
+    def _aud_toggled(self, _on):
+        """Settings item -> Arm rec button (see _arm_toggled)."""
+        if self._sync_guard:
+            return
+        self._sync_guard = True
+        try:
+            self.btn_arm.setChecked(self.act_aud.isChecked())
+        finally:
+            self._sync_guard = False
+
+    def _set_audio(self, on):
+        if on:
+            err = self._ensure_audio()
+            if err:
+                self.act_aud.setChecked(False)           # the toggle handler runs again with off, then this message stays
+                self.btn_arm.setChecked(False)           # the sync above is skipped while the guard is set
+                self.msg.setText(err)
+                return
+            self.msg.setText("audio recorder armed: waiting for a signal above the background")
+        elif self.aud is not None and self.aud.manual:
+            self.msg.setText("audio recorder disarmed; Rec keeps recording")
+        else:
+            self._close_audio("audio recorder off")
+
+    def _set_rec(self, on):
+        """Rec button: record audio now, until clicked again. Shares the audio recorder with Arm rec."""
+        if on:
+            err = self._ensure_audio()
+            if err:
+                self.btn_rec.setChecked(False)
+                self.msg.setText(err)
+                return
+            self._iq_log(self.aud.set_manual(True))
+            self.msg.setText("recording audio until Rec is clicked again")
+        elif self.aud is not None:
+            self._iq_log(self.aud.set_manual(False))
+            if self.act_aud.isChecked():
+                self.msg.setText("Rec off: audio recorder still armed")
+            else:
+                self._close_audio("Rec off")
+
+    def _iq_window(self):
+        """Pass the tuning and displayed span to the recorders. A change restarts them."""
+        half = self.span_hz / 2
+        if self.iq is not None:
+            self._iq_log(self.iq.retarget(self.tune_hz, self.disp_off - half, self.disp_off + half))
+        if self.aud is not None:
+            self._iq_log(self.aud.retarget(self.tune_hz, self.disp_off - half, self.disp_off + half))
+
+    def _iq_log(self, lines):
+        for line in lines:
+            self.decode_pane.append(line, False)
+            self.msg.setText(line)
+
+    # ---- Settings: FFT size, applied in place
+    def _on_nfft_action(self, n):
+        """The waterfall and the background average start again. Frequency, span, band and mode are kept."""
+        if n == self.an.nfft:
+            return
+        self.an.set_nfft(n)
+        self.row_s = self.an.row_s
+        self.cfg_version += 1          # decodes still in flight were built on the old rows
+        self._configure(settle=False)  # rebuilds the displayed bins, averages and the rate detector
+        self._refresh()                # re-sizes the waterfall buffer and updates the status line
+
+    def _update_tx_label(self):
+        tx = self.an.tx
+        unit = "(raw)" if self.an.raw else "(SNR)"
+        if tx.active and tx.center is not None:
+            pk = "--" if tx.tx_peak is None else f"{tx.tx_peak:+.1f}"
+            text = (f"Tx in progress: {self.an.freq_khz[tx.center] / 1e3:.4f} MHz, "
+                    f"peak {pk} dB {unit}")
+        elif tx.last is not None:
+            text = "Last Tx: " + tx_line(tx.last, self.an.raw)
+        else:
+            text = "Tx Test: listening"
+        self.tx_label.setText(text)
+
+    def _set_paused(self, on):
+        self._flush_tracks()            # pausing or resuming ends any transmission in progress
+        if self.iq is not None:
+            self._iq_log(self.iq.restart("receiver stopped" if on else "receiver restarted"))
+        if self.aud is not None:
+            self._iq_log(self.aud.restart("receiver stopped" if on else "receiver restarted"))
+        self.paused = on
+        self.btn_pause.setText("Resume" if on else "Pause")
+        if on:
+            self.radio.stop()
+            self.msg.setText("Paused: receiver stopped")
+            return
+        self.cur_slot = None                    # no decode of the slot that straddles the pause
+        self.an.next_pos = None                 # resync the analyzer with the ring
+        self.an.tx.reset_events()
+        if self.radio.resume():
+            self.msg.setText("")
+        else:
+            self.msg.setText("Receiver restart failed")
+
+    def _reset_peak(self):
+        if self.blue_mode == "avg":
+            # restart the 15 s average from the live trace, shown at once even if paused
+            self.an.restart_average()
+            if self.an.spec_avg_db is not None:
+                self.spec_avg_curve.setData(self.an.freq_khz, self.an.spec_avg_db)
+        else:
+            self.an.peak_db = None
+
+    def _fit_spec_y(self, spec_db, blue):
+        """Raw power: fit the spectrum axis to the traces. The floor is 5 dB below the 5th percentile
+        of the live trace in the current span; the top sits 5 dB above the highest trace."""
+        lo = math.floor(float(np.percentile(spec_db, 5))) - 5
+        hi = math.ceil(float(np.max(spec_db)))
+        if blue is not None:
+            hi = max(hi, math.ceil(float(np.max(blue))))
+        hi += 5
+        if self.spec_y is None or abs(lo - self.spec_y[0]) > 3 or abs(hi - self.spec_y[1]) > 3:
+            self.spec_y = (lo, hi)                      # small changes are ignored: no label jitter
+            self.spec.setYRange(lo, hi, padding=0)
+
+    # ---- control callbacks
+    def retune(self, delta_hz):
+        new = self.tune_hz + delta_hz
+        if not self.radio.can_tune(new):
+            self.msg.setText(f"Out of tuning range ({self.radio.range_label})")
+            return
+        if not self.radio.set_freq(new):
+            self.msg.setText("Tuning failed")
+            return
+        self.tune_hz = new
+        self.manual_tuned = True
+        self.cfg_version += 1
+        self._configure(settle=True)
+        self._refresh()
+        self.msg.setText("")
+
+    def on_span(self, _idx):
+        self.manual_tuned = True
+        data = self.span_box.currentData()
+        khz = self.rate / 1e3 if data is None else float(data)
+        khz = min(khz, self.rate / 1e3)
+        self.span_hz = khz * 1e3
+        self.cfg_version += 1
+        self._configure(settle=False)
+        self._refresh()
+        self.msg.setText("")
+
+    def save_png(self):
+        path = os.path.join(os.getcwd(), datetime.now().strftime("drec1_%Y%m%d_%H%M%S.png"))
+        pix = self.grab()
+        if self.spec_pop.isVisible():
+            # the spectrum readout is a separate top-level window, which grab() leaves out
+            p = QtGui.QPainter(pix)
+            self.spec_pop.render(p, self.spec_pop.pos() - self.mapToGlobal(QtCore.QPoint(0, 0)))
+            p.end()
+        if pix.save(path, "PNG"):
+            self.msg.setText(f"Saved {path}")
+        else:
+            self.msg.setText("Save failed")
+
+    def save_trace_csv(self):
+        """Save the blue trace as currently displayed (15 s average or peak hold) as a CSV file."""
+        x, y = self.spec_avg_curve.getData()
+        if x is None or y is None or len(x) == 0:
+            self.msg.setText("No trace to save yet")
+            return
+        kind = "avg" if self.blue_mode == "avg" else "peak"
+        unit = "power" if self.an.raw else "snr"
+        path = os.path.join(os.getcwd(), datetime.now().strftime(f"drec1_{kind}_%Y%m%d_%H%M%S.csv"))
+        try:
+            with open(path, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["frequency_kHz", f"{kind}_{unit}_dB"])
+                for xv, yv in zip(x, y):
+                    w.writerow([f"{xv:.4f}", f"{yv:.2f}"])
+        except OSError as e:
+            self.msg.setText(f"CSV save failed: {e}")
+            return
+        self.msg.setText(f"Saved {path}")
+
+    def _set_marks_visible(self, on):
+        self.show_marks = on
+        if not on and self.ov is not None:
+            self.ov.fill(0)
+        self.dirty = True
+
+    def _set_calls_visible(self, on):
+        self.show_call = on
+        self.dirty = True
+
+    # ---- hover popup
+    def eventFilter(self, obj, ev):
+        if obj is self.wf_plot.viewport():
+            if ev.type() == QtCore.QEvent.Type.Leave and self.pop.isVisible():
+                self.pop_hide.start()
+            elif (ev.type() == QtCore.QEvent.Type.MouseButtonPress
+                  and ev.button() == QtCore.Qt.MouseButton.LeftButton
+                  and self.pop.isVisible() and self.pop_mark is not None):
+                sp = self.wf_plot.mapToScene(ev.position().toPoint())
+                p = self.wf_plot.getViewBox().mapSceneToView(sp)
+                if self._mark_at(p.x(), p.y()) is self.pop_mark:
+                    QtGui.QDesktopServices.openUrl(
+                        QtCore.QUrl(f"https://www.qrz.com/db/{self.pop_mark['call']}"))
+        if obj is self.spec.viewport():
+            if ev.type() == QtCore.QEvent.Type.Leave:
+                self._hide_spec_readout()
+        return super().eventFilter(obj, ev)
+
+    def _hide_spec_readout(self):
+        self.spec_pop.hide()
+        self.spec_marker.setVisible(False)
+
+    def _on_spec_hover(self, scene_pos):
+        vb = self.spec.getViewBox()
+        x_data, y_data = self.spec_avg_curve.getData()
+        if (x_data is None or len(x_data) == 0 or y_data is None
+                or not vb.sceneBoundingRect().contains(scene_pos)):
+            self._hide_spec_readout()
+            return
+        p = vb.mapSceneToView(scene_pos)
+        x0, x1 = vb.viewRange()[0]
+        khz_per_px = (x1 - x0) / max(vb.width(), 1)
+        idx = np.flatnonzero(np.abs(x_data - p.x()) <= SPEC_SNAP_PX * khz_per_px)
+        if idx.size == 0:
+            self._hide_spec_readout()
+            return
+        i = idx[int(np.argmax(y_data[idx]))]
+        unit = "(raw)" if self.an.raw else "(SNR)"
+        self.spec_pop.setText(f"{x_data[i] / 1000.0:.4f} MHz   {y_data[i]:+.1f} dB {unit}")
+        self.spec_marker.setData([x_data[i]], [y_data[i]])
+        self.spec_marker.setVisible(True)
+        self.spec_pop.adjustSize()
+        self.spec_pop.move(QtGui.QCursor.pos() + QtCore.QPoint(18, 18))
+        self.spec_pop.show()
+
+    def _mark_at(self, x_khz, y_s):
+        """Most recent decoded box with a callsign under the given plot coordinates, or None."""
+        if self.newest_s is None or not self.rows:
+            return None
+        j = y_s / self.row_s + self.rows                # fractional buffer row, as in _row_index
+        for m in reversed(self.marks):
+            if not m.get("call") or not m["x0"] <= x_khz <= m["x0"] + m["w"]:
+                continue
+            if self._row_index(m["s0"]) <= j < self._row_index(m["s1"]) + 1:
+                return m
+        return None
+
+    def _on_hover(self, scene_pos):
+        vb = self.wf_plot.getViewBox()
+        if not vb.sceneBoundingRect().contains(scene_pos):
+            return
+        p = vb.mapSceneToView(scene_pos)
+        m = self._mark_at(p.x(), p.y())
+        if m is None:
+            if self.pop.isVisible() and not self.pop_hide.isActive():
+                self.pop_hide.start()
+            return
+        self.pop_hide.stop()
+        if m is not self.pop_mark:
+            self.pop_mark = m
+            self.pop_html = None
+            colour = "#b7410e" if m["cq"] else "#ffffff"
+            self.pop.setStyleSheet(f"background-color: rgba(0, 0, 0, 220); "
+                                   f"border: 1px solid {colour}; color: {colour};")
+        html = self._popup_html(m)
+        if html != self.pop_html:                       # refreshed in case a grid arrived since
+            self.pop_html = html
+            self.pop.setText(html)
+            self.pop.adjustSize()
+        self.pop.move(QtGui.QCursor.pos() + QtCore.QPoint(18, 18))
+        self.pop.show()
+
+    def _popup_html(self, m):
+        grid = self.grids.get(m["call"])
+        lines = [f"<div style='font-size:18pt; font-weight:bold'>{m['call']}</div>"]
+        if grid:
+            miles = grid_distance_miles(MY_GRID, grid)
+            lines.append(f"<div>Grid {grid}, {miles:.0f} mi</div>")
+        lines.append(f"<div>SNR {m['snr']:+d} dB</div>")
+        lines.append(f"<div>Offset {m['offset']} Hz</div>")
+        return "".join(lines)
+
+    def _hide_popup(self):
+        self.pop.hide()
+        self.pop_mark = None
+        self.pop_html = None
+
+    def _drop_label(self, m):
+        item = m.pop("label", None)
+        if item is not None:
+            self.wf_plot.removeItem(item)
+
+    def _sync_call_labels(self):
+        """Place each sender's callsign in the middle of its signal box; hidden with Mark or Call off.
+        Where two labels would overlap, one moves up and the other down by half a label height."""
+        show = self.show_marks and self.show_call
+        fm = QtGui.QFontMetrics(QtGui.QFont("sans-serif", 8))
+        lab_h = fm.height()                                 # rows: the waterfall has one row per pixel
+        px_per_khz = self.wf_plot.getViewBox().width() / max(self.f1 - self.f0, 1e-9)
+        entries = []
+        for m in self.marks:
+            if not show or not m.get("call") or self.newest_s is None:
+                self._drop_label(m)
+                continue
+            r0 = self._row_index(m["s0"])
+            r1 = self._row_index(m["s1"])
+            lo, hi = max(r0, 0), min(r1, self.rows - 1)     # visible part of the box
+            if lo > hi:
+                self._drop_label(m)
+                continue
+            item = m.get("label")
+            if item is None:
+                item = pg.TextItem(m["call"], color=MARK_RGBA_CQ[:3] if m["cq"] else (200, 200, 200),
+                                   anchor=(0.5, 0.5), fill=pg.mkBrush(0, 0, 0, 170))
+                item.setFont(QtGui.QFont("sans-serif", 8))
+                self.wf_plot.addItem(item)
+                m["label"] = item
+            cx_khz = m["x0"] + m["w"] / 2
+            entries.append({"item": item, "cx_khz": cx_khz,
+                            "x_px": (cx_khz - self.f0) * px_per_khz,
+                            "w_px": fm.horizontalAdvance(m["call"]) + 6,
+                            "row": (lo + hi) / 2 + 0.5, "shift": 0.0})
+        for i, b in enumerate(entries):
+            for a in entries[:i]:
+                if a["shift"] or b["shift"]:               # each label moves at most once
+                    continue
+                if (abs(a["x_px"] - b["x_px"]) < (a["w_px"] + b["w_px"]) / 2
+                        and abs(a["row"] - b["row"]) < lab_h):
+                    half = lab_h / 2
+                    up, down = (a, b) if a["row"] >= b["row"] else (b, a)
+                    up["shift"], down["shift"] = half, -half
+        for e in entries:
+            e["item"].setPos(e["cx_khz"], (e["row"] + e["shift"] - self.rows) * self.row_s)
+
+    # ---- FT8 slot handling
+    def _index_at(self, now, boundary):
+        return self.ring.total - int((now - boundary) * self.rate)
+
+    def _start_decode(self, slot_time, start_idx, cfg_ver):
+        stamp = time.strftime("%H:%M:%S", time.gmtime(slot_time))
+        if cfg_ver != self.cfg_version:
+            self.msg.setText(f"Slot {stamp} UTC skipped: window changed during slot")
+            return
+        if self.decoding:
+            self.msg.setText(f"Slot {stamp} UTC skipped: previous decode still running")
+            return
+        z = self.ring.read(start_idx, int(round(MODES[self.mode]["slot_s"] * self.rate)))
+        if z is None:
+            self.msg.setText(f"Slot {stamp} UTC skipped: samples overwritten")
+            return
+        self.decoding = True
+        cfg = (self.tune_hz, self.disp_off, self.span_hz, self.mode)
+        threading.Thread(target=self._decode_thread, args=(z, slot_time, cfg, start_idx),
+                         daemon=True).start()
+
+    def _decode_thread(self, z, slot_time, cfg, start_idx):
+        tune_hz, disp_off, span_hz, mode = cfg
+        try:
+            recs = run_decode(z, self.rate, slot_time, tune_hz, disp_off, span_hz,
+                              self.jt9_path, self.shm_dir, mode)
+            for rec in recs:
+                rec["s0"] = start_idx              # sample index of the slot start
+            stamp = time.strftime("%H:%M:%S", time.gmtime(slot_time))
+            self.bridge.count.emit({"s0": start_idx, "mode": mode, "n": len(recs)})
+            self.bridge.status.emit(f"Slot {stamp} UTC: {len(recs)} decodes")
+            for rec in recs:
+                self.bridge.decode.emit(rec)
+        except Exception as e:
+            self.bridge.status.emit(f"Decode error: {e}")
+        finally:
+            self.bridge.done.emit()
+
+    def _on_decode(self, rec):
+        is_cq = rec["msg"].startswith("CQ ")
+        self.decode_pane.append(rec["line"], is_cq)
+        if rec["call"] and rec["grid"]:
+            self.grids[rec["call"]] = rec["grid"]          # last grid heard from each call, this session
+        self._update_stats(rec, is_cq)
+        if self.decode_t0 is not None and rec["mode"] == self.mode:
+            self.decode_times.append(rec["slot"])
+        try:
+            with open(self.all_txt, "a") as f:
+                f.write(rec["line"] + "\n")
+        except OSError as e:
+            self.msg.setText(f"ALL.TXT write failed: {e}")
+        self.marks.append({
+            "s0": rec["s0"],
+            "s1": rec["s0"] + int(round(MODES[rec["mode"]]["slot_s"] * self.rate)),
+            "cq": is_cq,
+            "call": rec["call"],
+            "snr": rec["snr"],
+            "offset": rec["offset"],
+            "x0": rec["rf_hz"] / 1e3,
+            "w": MODES[rec["mode"]]["tone_bw"] / 1e3,
+        })
+        if self.newest_s is not None and self.rows:      # forget boxes scrolled off, even when hidden
+            keep = []
+            for old in self.marks:
+                if self._row_index(old["s1"]) >= 0:
+                    keep.append(old)
+                else:
+                    self._drop_label(old)
+            self.marks = keep
+        self.dirty = True
+
+    def _update_stats(self, rec, is_cq):
+        """Add one decode to the per-callsign totals shown in the Stats window."""
+        call = rec["call"]
+        if not call or rec["mode"] != self.stats_mode:   # unidentified sender, or a leftover from the old mode
+            return
+        snr, slot = rec["snr"], rec["slot"]
+        s = self.stats.get(call)
+        if s is None:
+            s = self.stats[call] = {"first": slot, "last": slot, "total": 0, "cq": 0,
+                                    "snr_min": snr, "snr_max": snr, "snr_sum": 0, "grid": None,
+                                    "rpt_to": set()}
+        s["first"] = min(s["first"], slot)
+        s["last"] = max(s["last"], slot)
+        s["total"] += 1
+        s["cq"] += int(is_cq)
+        s["snr_min"] = min(s["snr_min"], snr)
+        s["snr_max"] = max(s["snr_max"], snr)
+        s["snr_sum"] += snr
+        if rec["grid"]:
+            s["grid"] = rec["grid"]
+        addressee = report_to(rec["msg"])
+        if addressee:
+            s["rpt_to"].add(addressee)
+        self.stats_win.mark_dirty()
+
+    def show_stats(self):
+        self.stats_win.rebuild()
+        self.stats_win.show()
+        self.stats_win.raise_()
+        self.stats_win.activateWindow()
+
+    def _on_decode_status(self, text):
+        self.msg.setText(text)
+
+    def _on_decode_done(self):
+        self.decoding = False
+        self._update_rate()     # once per FT8 slot, after that slot's decodes have been counted
+
+    # ---- decode count strip beside the waterfall
+    def _set_count_strip(self, on):
+        self.count_plot.setVisible(on)
+        self.count_spacer.setVisible(on)
+
+    def _clear_slot_counts(self):
+        for e in self.slot_counts:
+            if e["item"] is not None:
+                self.count_plot.removeItem(e["item"])
+        self.slot_counts = []
+
+    def _on_slot_count(self, info):
+        if info["mode"] != self.mode:           # slot decoded under the previous mode
+            return
+        span = int(round(MODES[info["mode"]]["slot_s"] * self.rate))
+        self.slot_counts.append({"s0": info["s0"], "s1": info["s0"] + span,
+                                 "n": info["n"], "item": None})
+        self.dirty = True
+
+    def _sync_count_labels(self):
+        """Centre each slot's decode count on that slot's rows in the strip."""
+        if self.newest_s is None or not self.rows:
+            return
+        keep = []
+        for e in self.slot_counts:
+            r0 = self._row_index(e["s0"])
+            r1 = self._row_index(e["s1"])
+            if r1 < 0:                          # scrolled off the top: forget it
+                if e["item"] is not None:
+                    self.count_plot.removeItem(e["item"])
+                continue
+            keep.append(e)
+            if e["item"] is None:
+                item = pg.TextItem(str(e["n"]), color=(200, 200, 200), anchor=(0.5, 0.5),
+                                   fill=pg.mkBrush(0, 0, 0, 170))
+                item.setFont(QtGui.QFont("sans-serif", 9))
+                self.count_plot.addItem(item)
+                e["item"] = item
+            lo, hi = max(r0, 0), min(r1, self.rows - 1)
+            e["item"].setPos(0.5, ((lo + hi) / 2 + 0.5 - self.rows) * self.row_s)
+        self.slot_counts = keep
+
+    # ---- waterfall
+    def _realloc(self, h):
+        """Make the waterfall exactly h rows, one row per screen pixel."""
+        self.rows = h
+        ncols = len(self.an.freq_khz)
+        self.wf = np.full((h, ncols), -1e9, dtype=np.float32)
+        self.ov = np.zeros((h, ncols), dtype=np.uint8)
+        self.valid_rows = 0
+        self.wf_plot.setYRange(-h * self.row_s, 0, padding=0)
+        self.dirty = True
+
+    def _compress(self, x, knee):
+        """Linear up to the calibrated top, then logarithmic so strong signals keep their gradient."""
+        K = self.compress
+        if K <= 0:
+            return x
+        over = np.maximum(x - knee, 0.0)
+        return np.where(x <= knee, x, knee + K * np.log1p(over / K))
+
+    def _row_index(self, s):
+        """Buffer row holding the waterfall row that starts at sample s (newest row = bottom)."""
+        return self.rows - 1 - int(round((self.newest_s - s) / self.an.hop))
+
+    def _paint_marks(self):
+        """Write corner brackets for each decode into the overlay codes, in row/column space."""
+        h = self.rows
+        freq = self.an.freq_khz
+        ncols = len(freq)
+        keep = []
+        for m in self.marks:
+            r0 = self._row_index(m["s0"])
+            r1 = self._row_index(m["s1"])
+            if r1 < 0:                              # scrolled off the top: forget it
+                self._drop_label(m)
+                continue
+            keep.append(m)
+            c0 = int(np.searchsorted(freq, m["x0"], side="left"))
+            c1 = int(np.searchsorted(freq, m["x0"] + m["w"], side="right"))
+            c1 = max(c1, c0 + 1)
+            c0 = min(c0, ncols - 1)
+            c1 = min(c1, ncols)
+            if c0 >= c1:
+                continue
+            flag = 2 if m["cq"] else 1
+            arm_c = max(2, int(0.4 * (c1 - c0)))   # horizontal arm, columns
+            arm_r = max(2, int(0.2 * (r1 - r0 + 1)))   # vertical arm, rows
+
+            # CQ outlines are 2 px: each stroke also paints the pixel just inside it
+            t = 1 if m["cq"] else 0
+            for k in range(t + 1):
+                # vertical arms along the left and right edges, clipped to the buffer
+                for col in (c0 + k, c1 - 1 - k):
+                    if not 0 <= col < ncols:
+                        continue
+                    ta, tb = max(r0, 0), min(r0 + arm_r, h)
+                    ba, bb = max(r1 - arm_r + 1, 0), min(r1 + 1, h)
+                    if ta < tb:
+                        self.ov[ta:tb, col] = flag
+                    if ba < bb:
+                        self.ov[ba:bb, col] = flag
+                # horizontal arms at the top and bottom corners
+                for row in (r0 + k, r1 - k):
+                    if 0 <= row < h:
+                        self.ov[row, c0:c0 + arm_c] = flag
+                        self.ov[row, c1 - arm_c:c1] = flag
+        self.marks = keep
+
+    def _compose(self):
+        """Build one RGBA image of waterfall + overlay and hand it to the image item."""
+        lo, knee = self.levels
+        top = float(self._compress(knee + HEADROOM_DB, knee))
+        comp = self._compress(self.wf, knee)
+        scale = max(top - lo, 1e-9)
+        idx = np.clip((comp - lo) / scale * 255.0, 0, 255).astype(np.uint8)
+        rgba = self.lut_rgba[idx]                   # (rows, cols, 4) uint8
+        if self.show_marks and self.ov is not None:
+            rgba[self.ov == 1] = MARK_RGBA_OTHER
+            rgba[self.ov == 2] = MARK_RGBA_CQ
+        if self.show_marks and self.mode is not None and self.newest_s is not None:
+            self._paint_slot_lines(rgba)
+        self.img.setImage(np.ascontiguousarray(rgba.transpose(1, 0, 2)), autoLevels=False)
+        self.img.setRect(QtCore.QRectF(self.f0, -self.rows * self.row_s,
+                                       self.f1 - self.f0, self.rows * self.row_s))
+
+    def _paint_slot_lines(self, rgba):
+        """Draw one row across the waterfall at each decode slot boundary (FT8 15 s, FT4 7.5 s)."""
+        slot_s = MODES[self.mode]["slot_s"]
+        now = time.time()
+        b = math.ceil((now - self.rows * self.row_s) / slot_s) * slot_s
+        while b <= now:
+            r = self._row_index(self._index_at(now, b))
+            if 0 <= r < self.rows:
+                rgba[r, :] = SLOT_LINE_RGBA
+            b += slot_s
+
+    def tick(self):
+        sec = int(time.time())
+        if sec != self.clock_sec:
+            self.clock_sec = sec
+            self.utc_label.setText("UTC " + time.strftime("%H:%M:%S", time.gmtime(sec)))
+        if self.paused:
+            return
+        h = int(self.wf_plot.getViewBox().height())
+        if h > 10 and h != self.rows:
+            self._realloc(h)
+
+        # decode slot boundaries: UTC multiples of the mode's cycle (15 s FT8, 7.5 s FT4)
+        now = time.time()
+        slot_s = MODES[self.mode]["slot_s"] if self.mode is not None else 15.0
+        slot_b = int(now // slot_s) * slot_s
+        if self.cur_slot is None:
+            self.cur_slot = (slot_b, self._index_at(now, slot_b), self.cfg_version)
+        elif slot_b != self.cur_slot[0]:
+            prev_b, prev_idx, prev_ver = self.cur_slot
+            if self.mode is not None:
+                self._start_decode(prev_b, prev_idx, prev_ver)
+            self.cur_slot = (slot_b, self._index_at(now, slot_b), self.cfg_version)
+
+        rows_db, spec_db = self.an.process()
+        if rows_db is not None:
+            self.newest_wall = time.time() - self.an.nfft / (2.0 * self.rate)
+            self._update_wf_clock()
+        if self.track_on and self.trk is not None and rows_db is not None:
+            self._feed_track(rows_db)
+        if self.wwv_on and self.wwv is not None:
+            for rec in self.wwv.process():
+                self._on_wwv_minute(rec)
+        if self.cw_on and self.cw is not None:
+            for rec in self.cw.process():
+                self._on_cw(rec)
+            if self.cw_kind == "FM" and self.fm_plot is not None and self.fm_plot.isVisible():
+                self.fm_plot.update_from(self.cw, self.ring.total)
+        if self.iq is not None:
+            self._iq_log(self.iq.process())
+        if self.aud is not None:
+            self._iq_log(self.aud.process())
+        if self.an.skip_tx:
+            self._update_tx_label()
+            blk = int(time.time() // NOISE_REPORT_S)
+            if blk != self.noise_blk:
+                self.noise_blk = blk
+                rep = self.an.tx.take_noise_report()
+                if rep is not None and self.chk_noise.isChecked():
+                    self._log_noise(rep)
+            res = self.an.tx.new_result
+            if res is not None:
+                self.an.tx.new_result = None
+                self._log_tx(res)
+        if rows_db is not None and self.wf is not None:
+            k = min(rows_db.shape[0], self.rows)
+            if k < self.rows:
+                self.wf[:-k] = self.wf[k:]
+                self.ov[:-k] = self.ov[k:]          # overlay scrolls with the pixels
+            self.wf[-k:] = rows_db[-k:]
+            self.ov[-k:] = 0
+            self.newest_s = self.an.next_pos - self.an.hop
+            self.valid_rows = min(self.valid_rows + k, self.rows)
+
+            if self.levels is None and self.valid_rows >= LEVELS_MIN_ROWS:
+                v = self.wf[-self.valid_rows:][::2, ::4]     # valid data only
+                lo, hi = np.percentile(v, [5, 99.5])
+                hi = max(float(hi), float(lo) + 1.0)
+                self.levels = (float(lo), hi)                # frozen after this
+
+            self.spec_curve.setData(self.an.freq_khz, spec_db)
+            blue = self.an.peak_db if self.blue_mode in ("peak", "txskip") else self.an.spec_avg_db
+            if blue is not None:
+                self.spec_avg_curve.setData(self.an.freq_khz, blue)
+            if self.an.raw:
+                self._fit_spec_y(spec_db, blue)
+            self.dirty = True
+
+        # One image update per change: waterfall pixels and marks together
+        if self.dirty and self.wf is not None and self.levels is not None and self.valid_rows > 0:
+            if self.show_marks and self.newest_s is not None and self.marks:
+                self._paint_marks()
+            self._compose()
+            self._sync_call_labels()
+            self._sync_count_labels()
+            self.wf_plot.getAxis("left").picture = None     # UTC ticks move with the rows
+            self.wf_plot.getAxis("left").update()
+            self.dirty = False
