@@ -1,0 +1,6 @@
+*.dll
+*.exe
+*.wav
+*.TXT
+*_info.json
+*wisdom.dat
