@@ -28,6 +28,7 @@ from drec1.dsp.wwv import (
     wwv_line,
     wwv_ms,
 )
+from drec1.fsk16.monitor import FSK_SPAN_KHZ, FskMonitor, fsk_line
 from drec1.ft8.decode import FT8_AUDIO_MAX_SPAN, MODES, run_decode
 from drec1.ft8.messages import MY_GRID, grid_distance_miles, report_to
 from drec1.gui.decodes import DecodeBridge, DecodePopout, DecodeWindow
@@ -135,6 +136,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cw_kind = "CW"             # "CW" or "FM": which decoder self.cw is
         self.cw_txt = os.path.join(os.path.dirname(os.path.abspath(all_txt)), "CW.TXT")
         self.fm_txt = os.path.join(os.path.dirname(os.path.abspath(all_txt)), "FM.TXT")
+        self.fsk = None                 # FskMonitor while in FSK16 mode
+        self.fsk_txt = os.path.join(os.path.dirname(os.path.abspath(all_txt)), "FSK16.TXT")
         self.onset_log_on = False       # write the onset CSV (debugging); set from the WWV window
         self.wwv_mhz = WWV_DEFAULT_MHZ  # WWV frequency last chosen from the menu
         self.track_on = False           # Track mode: one line per transmission, logged to CSV
@@ -235,10 +238,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_calls.setCheckable(True)
         self.btn_calls.setChecked(True)                 # on by default, as Mark
         self.show_call = True
-        # mode menu: FT8, FT4, CW, FM, Track, a WWV submenu (frequencies, timing window, capture), Off
+        # mode menu: FT8, FT4, CW, FM, FSK16, Track, a WWV submenu (frequencies, timing window, capture), Off
         self.mode_menu = QtWidgets.QMenu(self)
         self.mode_actions = {}
-        for name in ("FT8", "FT4", "CW", "FM", "Track"):
+        for name in ("FT8", "FT4", "CW", "FM", "FSK16", "Track"):
             a = self.mode_menu.addAction(name)
             a.setCheckable(True)
             a.triggered.connect(lambda _=False, n=name: self._on_mode_action(n))
@@ -331,6 +334,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if has_iqc:
             self.act_iqc.setChecked(self.radio.iq_correct)
             self.act_iqc.toggled.connect(self._set_iq_correct)
+        self.act_fsk_crc = self.settings_menu.addAction("FSK16: show CRC failures")
+        self.act_fsk_crc.setCheckable(True)
+        self.act_fsk_crc.setChecked(True)
         self.settings_menu.addSeparator()
         self.act_iq = self.settings_menu.addAction("Record IQ on signal")
         self.act_iq.setCheckable(True)
@@ -539,6 +545,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._iq_log(self.iq.close())
         if self.aud is not None:
             self._iq_log(self.aud.close())
+        if self.fsk is not None:
+            self._iq_log(self.fsk.close())
         self._detach_filters()
         super().closeEvent(ev)
 
@@ -550,6 +558,8 @@ class MainWindow(QtWidgets.QMainWindow):
             mode = "WWV"
         elif self.track_on:
             mode = "Track"
+        elif self.fsk is not None:
+            mode = "FSK16"
         else:
             mode = self.mode or "Off"
         return {
@@ -563,6 +573,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "raw_power": self.act_raw.isChecked(),
             "time_average": self.act_avg.isChecked(),
             "background_percent": self.floor_slider.value(),
+            "fsk_show_crc_failures": self.act_fsk_crc.isChecked(),
             "fft_size": self.an.nfft,
         }
 
@@ -587,7 +598,7 @@ class MainWindow(QtWidgets.QMainWindow):
         wwv = get("wwv_mhz", (int, float))
         if mode == "WWV" and wwv is not None:
             self._enter_wwv(float(wwv))
-        elif mode in ("CW", "FM", "Track", "FT8", "FT4", "Off"):
+        elif mode in ("CW", "FM", "FSK16", "Track", "FT8", "FT4", "Off"):
             self._on_mode_action(mode)
         peak = get("peak_avg", str)
         if peak is not None and self.blue_box.findData(peak) >= 0:
@@ -601,6 +612,9 @@ class MainWindow(QtWidgets.QMainWindow):
         background = get("background_percent", (int, float))
         if background is not None:
             self.floor_slider.setValue(max(0, min(95, round(background))))
+        crc_show = get("fsk_show_crc_failures", bool)
+        if crc_show is not None:
+            self.act_fsk_crc.setChecked(crc_show)
         # Entering CW, FM or WWV sets its own narrow window, so the saved window is put back last
         center, span = get("center_mhz", (int, float)), get("span_khz", (int, float))
         if center is not None and span is not None and span > 0:
@@ -723,6 +737,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---- decode mode: FT8, FT4, WWV or off (one at a time)
     def _on_mode_action(self, name):
+        if name == "FSK16":
+            if self._enter_fsk16():
+                self._select_mode_box("FSK16")
+            return
         if name == "Track":
             self._enter_track()
             self._select_mode_box("Track")
@@ -731,6 +749,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._leave_track()
         if self.wwv_on:
             self._leave_wwv()
+        if self.fsk is not None:
+            self._leave_fsk()
         if name in ("CW", "FM"):
             self._enter_cw(name)
             return
@@ -867,6 +887,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _enter_tx_mode(self):
         self.an.tx.reset_events()
+        if self.fsk is not None:
+            self._leave_fsk()
         if self.track_on:
             self._leave_track()
         if self.wwv_on:
@@ -894,6 +916,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _enter_track(self):
         if self.track_on:
             return
+        if self.fsk is not None:
+            self._leave_fsk()
         if self.cw_on:
             self._leave_cw()
         if self.wwv_on:
@@ -964,9 +988,59 @@ class MainWindow(QtWidgets.QMainWindow):
         self._log_tracks(closed)
         self.tx_label.setText(f"Track: {self.trk_n} logged, {len(self.trk.active)} in progress")
 
+    # ---- FSK16 mode: FSK16-128 frames in the FM audio of a 20 kHz channel. The opening sweep is searched
+    # for continuously, and each frame is decoded when it is found, not in time slots.
+    def _enter_fsk16(self):
+        if self.rate % AUD_RATE:
+            self.msg.setText(f"FSK16 needs a receiver rate that is a multiple of {AUD_RATE} S/s")
+            return False
+        if self.track_on:
+            self._leave_track()
+        if self.wwv_on:
+            self._leave_wwv()
+        if self.cw_on:
+            self._leave_cw()
+        if self.an.skip_tx:
+            self.blue_box.setCurrentIndex(self.blue_box.findData("peak"))
+        self._set_mode(None)
+        self.fsk = FskMonitor(self.ring, self.rate)
+        self.decode_dock.setWindowTitle("FSK16 decodes")
+        self.popout.setWindowTitle("FSK16 decodes")
+        khz = self.tune_hz / 1e3
+        self._tune_window(self.tune_hz / 1e6, khz - FSK_SPAN_KHZ / 2, khz + FSK_SPAN_KHZ / 2)
+        self.rate_label.setText("")
+        self.tx_label.setText("FSK16: listening")
+        return True
+
+    def _leave_fsk(self):
+        if self.fsk is not None:
+            self._iq_log(self.fsk.close())
+        self.fsk = None
+        self.tx_label.setText("")
+        self.decode_dock.setWindowTitle("Decodes")
+        self.popout.setWindowTitle("Decodes")
+        self._update_rate()
+
+    def _on_fsk(self, rec):
+        """Every CRC-passing frame is shown, with each copy. CRC failures are shown if the Settings option is on.
+        Only CRC-passing frames go to FSK16.TXT."""
+        line = fsk_line(rec)
+        if rec.get("crc_ok") or self.act_fsk_crc.isChecked():
+            self.decode_pane.append(line, False)
+        if not rec.get("crc_ok"):
+            return
+        self.tx_label.setText(f"FSK16 {rec['mhz']:.4f} MHz: {rec.get('text') or rec.get('call', '')}")
+        try:
+            with open(self.fsk_txt, "a") as f:
+                f.write(line + "\n")
+        except OSError as e:
+            self.tx_label.setText(f"FSK16.TXT write failed: {e}")
+
     # ---- CW and FM modes: Morse decoder on a 3 kHz window. CW reads on/off keying of the carrier;
     # FM reads keying of a 400 Hz FM tone from the sidebands of the carrier.
     def _enter_cw(self, kind="CW"):
+        if self.fsk is not None:
+            self._leave_fsk()
         if self.track_on:
             self._leave_track()
         if self.an.skip_tx:
@@ -1027,6 +1101,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---- WWV timing mode: tuned to a WWV frequency with decoding off; separate from Tx Test
     def _enter_wwv(self, mhz):
+        if self.fsk is not None:
+            self._leave_fsk()
         if self.track_on:
             self._leave_track()
         if self.cw_on:
@@ -1238,6 +1314,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._iq_log(self.iq.retarget(self.tune_hz, self.disp_off - half, self.disp_off + half))
         if self.aud is not None:
             self._iq_log(self.aud.retarget(self.tune_hz, self.disp_off - half, self.disp_off + half))
+        if self.fsk is not None:
+            self._iq_log(self.fsk.retarget(self.tune_hz, self.disp_off - half, self.disp_off + half))
 
     def _iq_log(self, lines):
         for line in lines:
@@ -1812,6 +1890,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.wwv_on and self.wwv is not None:
             for rec in self.wwv.process():
                 self._on_wwv_minute(rec)
+        if self.fsk is not None:
+            frames, msgs = self.fsk.process()
+            self._iq_log(msgs)
+            for rec in frames:
+                self._on_fsk(rec)
         if self.cw_on and self.cw is not None:
             for rec in self.cw.process():
                 self._on_cw(rec)

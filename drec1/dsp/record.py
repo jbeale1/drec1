@@ -284,10 +284,12 @@ class AudioRecorder(IqRecorder):
     decimated to AUD_RATE, and the FM discriminator and a 20 Hz high-pass give the audio. Only the audio is
     written, as a mono 16-bit WAV, with no de-emphasis."""
 
-    def __init__(self, ring, rate, outdir):
+    def __init__(self, ring, rate, outdir, listen=False, audio_s=None):
         self.dec = int(round(rate / AUD_RATE))
         self.lpf = ssig.firwin(AUD_TAPS, AUD_HALF_HZ, fs=rate)
         self.manual = False              # Rec button: record continuously, ignoring the signal trigger
+        self.listen = listen             # demodulate only: no file is written (FSK16 mode)
+        self.audio_s = audio_s           # audio kept in the pre-roll buffer, seconds (default: pre-roll plus 3 s)
         super().__init__(ring, rate, outdir)
 
     def restart(self, reason):
@@ -299,7 +301,8 @@ class AudioRecorder(IqRecorder):
         self.nco_ph = 0.0
         self.peak_hz = None                                      # carrier estimate, set while the carrier is on
         self.last = None                                         # previous decimated sample, for the discriminator
-        self.a_pre = RingBuffer(int((IQ_PRE_S + 3.0) * AUD_RATE) + 1)   # audio pre-roll, samples
+        keep_s = self.audio_s if self.audio_s is not None else IQ_PRE_S + 3.0
+        self.a_pre = RingBuffer(int(keep_s * AUD_RATE) + 1)      # audio pre-roll, samples
         return lines
 
     def _frame(self, Pi, fc, now, out):
@@ -365,6 +368,8 @@ class AudioRecorder(IqRecorder):
     def _open(self, onset, now, out, manual=False):
         """Start a recording with AUD pre-roll: IQ_PRE_S before the onset, as far as the buffer holds it.
         A manual recording (Rec button) starts at the onset with no pre-roll."""
+        if self.listen:
+            return
         j_on = self._a_index(onset)
         j_pre = 0 if manual else int(IQ_PRE_S * AUD_RATE)
         oldest = max(0, self.a_pre.total - self.a_pre.size)
