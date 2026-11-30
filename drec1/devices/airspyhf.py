@@ -154,13 +154,32 @@ class AirspyHF(SdrDevice):
         return self.lib.airspyhf_set_samplerate(self.dev, rate) == 0
 
     def configure(self, args):
-        agc_on = args.agc == "on"
-        self.lib.airspyhf_set_hf_agc(self.dev, 1 if agc_on else 0)
-        if agc_on:
-            self.lib.airspyhf_set_hf_agc_threshold(self.dev, 1 if args.agc_threshold == "high" else 0)
+        self.agc_on = args.agc == "on"
+        self.agc_threshold = args.agc_threshold
+        self.att = args.att
+        self.lna = args.lna
+        self.lib.airspyhf_set_hf_agc(self.dev, 1 if self.agc_on else 0)
+        if self.agc_on:
+            self.lib.airspyhf_set_hf_agc_threshold(self.dev, 1 if self.agc_threshold == "high" else 0)
         else:
-            self.lib.airspyhf_set_hf_att(self.dev, args.att)
-        self.lib.airspyhf_set_hf_lna(self.dev, 1 if args.lna == "on" else 0)
+            self.lib.airspyhf_set_hf_att(self.dev, self.att)
+        self.lib.airspyhf_set_hf_lna(self.dev, 1 if self.lna == "on" else 0)
+
+    def set_agc(self, on):
+        """Turn AGC on or off while running. With AGC off the attenuator setting applies."""
+        self.agc_on = bool(on)
+        self.lib.airspyhf_set_hf_agc(self.dev, 1 if self.agc_on else 0)
+        if self.agc_on:
+            self.lib.airspyhf_set_hf_agc_threshold(self.dev, 1 if self.agc_threshold == "high" else 0)
+        else:
+            self.lib.airspyhf_set_hf_att(self.dev, self.att)
+
+    @property
+    def gain_label(self):
+        """Gain settings as they are now, for the spur map's gain check."""
+        if self.agc_on:
+            return f"agc on {self.agc_threshold} att {self.att} lna {self.lna}"
+        return f"agc off att {self.att} lna {self.lna}"
 
     def start(self, ring):
         self.ring = ring

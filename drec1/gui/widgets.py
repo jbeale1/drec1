@@ -7,10 +7,12 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 
 class FreqEntry(QtWidgets.QWidget):
-    """Tuned frequency in MHz as six digits; each digit has its own up and down arrow."""
+    """Tuned frequency in MHz as seven digits (to 100 Hz). When the frequency is not a 100 Hz step, two more digits
+    (10 Hz and 1 Hz) show, so a peak found to the hertz reads exactly. Each digit has its own up and down arrow."""
 
     requested = QtCore.Signal(int)                      # wanted tuning frequency, Hz
-    PLACES_HZ = [100_000_000, 10_000_000, 1_000_000, 100_000, 10_000, 1_000]
+    PLACES_HZ = [100_000_000, 10_000_000, 1_000_000, 100_000, 10_000, 1_000, 100, 10, 1]
+    FINE_FROM = 7                                       # digits from this index on show only below 100 Hz
 
     def __init__(self):
         super().__init__()
@@ -22,6 +24,7 @@ class FreqEntry(QtWidgets.QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
         self.digits = []
+        self.columns = []
         for i, place in enumerate(self.PLACES_HZ):
             if i == 3:                                  # decimal point after the MHz digits
                 dot = QtWidgets.QLabel(".")
@@ -29,6 +32,7 @@ class FreqEntry(QtWidgets.QWidget):
                 lay.addWidget(dot)
             col = QtWidgets.QVBoxLayout()
             col.setSpacing(0)
+            col.setContentsMargins(0, 0, 0, 0)
             up = QtWidgets.QToolButton()
             up.setArrowType(QtCore.Qt.ArrowType.UpArrow)
             lab = QtWidgets.QLabel("0")
@@ -41,15 +45,26 @@ class FreqEntry(QtWidgets.QWidget):
             col.addWidget(dn)
             up.clicked.connect(lambda _=False, p=place: self._step(p))
             dn.clicked.connect(lambda _=False, p=place: self._step(-p))
-            lay.addLayout(col)
+            box = QtWidgets.QWidget()
+            box.setLayout(col)
+            lay.addWidget(box)
             self.digits.append(lab)
+            self.columns.append(box)
         lay.addWidget(QtWidgets.QLabel("MHz"))
         lay.addStretch(1)
+        self._show_fine(False)
+
+    def _show_fine(self, on):
+        for box in self.columns[self.FINE_FROM:]:
+            box.setVisible(on)
 
     def set_hz(self, hz):
-        """Show the tuned frequency on the digits."""
+        """Show the tuned frequency on the digits: 100 Hz steps, or 1 Hz when it is not a 100 Hz step."""
         self._hz = int(hz)
-        for lab, ch in zip(self.digits, f"{round(hz / 1000):06d}"):
+        fine = self._hz % 100 != 0
+        self._show_fine(fine)
+        text = f"{self._hz:09d}" if fine else f"{round(self._hz / 100):07d}"
+        for lab, ch in zip(self.digits, text):
             lab.setText(ch)
 
     def _step(self, delta_hz):
@@ -64,8 +79,20 @@ class AudioOffsetAxis(pg.AxisItem):
         self.tune_hz = 0.0
         self.enableAutoSIPrefix(False)
 
+    def tickValues(self, minVal, maxVal, size):
+        """Always include the tuned frequency (0 Hz offset). Auto ticks that crowd it are dropped."""
+        levels = super().tickValues(minVal, maxVal, size)
+        zero = self.tune_hz / 1e3                   # kHz, like the values
+        if not levels or not (minVal <= zero <= maxVal):
+            return levels
+        out = []
+        for spacing, vals in levels:
+            keep = [v for v in vals if abs(v - zero) >= 0.35 * spacing]
+            out.append((spacing, sorted(keep + [zero])))
+        return out
+
     def tickStrings(self, values, scale, spacing):
-        return [f"{v * 1e3 - self.tune_hz:.0f}" for v in values]     # values are in kHz
+        return [f"{round(v * 1e3 - self.tune_hz):d}" for v in values]     # values are in kHz
 
 
 def utc_tick_values(ref, lo, hi):

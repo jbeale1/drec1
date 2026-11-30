@@ -17,6 +17,11 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from drec1 import VERSION
 from drec1.dsp.morse import CW_SPAN_KHZ, CwDecoder, FmDecoder, cw_line, fm_lines
 from drec1.dsp.record import AUD_RATE, AudioRecorder, IqRecorder
+from drec1.dsp.spurmap import (
+    SPUR_BAND_HI_HZ, SPUR_BAND_LO_HZ, SPUR_DWELL_S, SPUR_FILE, SPUR_LOG, SPUR_NFFT, SPUR_SETTLE_S, SpurSweep,
+    load_map, save_map, spur_lines, sweep_centres,
+)
+from drec1.dsp.speaker import AUD_RATE as SPK_RATE, Speaker
 from drec1.dsp.track import TRACK_CSV_FIELDS, TrackDetector, track_csv_row, track_line
 from drec1.dsp.txtest import tx_line, tx_noise_line
 from drec1.dsp.wwv import (
@@ -33,6 +38,7 @@ from drec1.ft8.decode import FT8_AUDIO_MAX_SPAN, MODES, run_decode
 from drec1.ft8.messages import MY_GRID, grid_distance_miles, report_to
 from drec1.gui.decodes import DecodeBridge, DecodePopout, DecodeWindow
 from drec1.gui.fm_plot import FmLevelPlot
+from drec1.gui.spur_window import SpurMapWindow
 from drec1.gui.stats import StatsWindow
 from drec1.gui.widgets import AudioOffsetAxis, FreqEntry, UtcSecondsAxis
 from drec1.gui.wwv_window import WwvStatsWindow
@@ -60,6 +66,8 @@ COUNT_STRIP_W = 34              # width of the decode-count strip beside the wat
 COUNT_AXIS_H = 50               # height of the top and bottom axes of the waterfall column, px
 
 SPAN_PRESETS = [
+    ("100 Hz", 0.1),
+    ("500 Hz", 0.5),
     ("1 kHz", 1.0),
     ("3 kHz", 3.0),
     ("6 kHz", 6.0),
@@ -110,6 +118,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.low_if = low_if
         self.tune_hz = tune_hz          # hardware tuning frequency, Hz
         self.disp_off = disp_off        # display centre relative to tuning, Hz
+        self.tune_place = "free"        # "free", "centre" (display centre on the tuning) or "left" (tuning at the left edge)
         self.span_hz = span_hz          # display width, Hz
         self.jt9_path = jt9_path
         self.shm_dir = shm_dir
@@ -288,7 +297,6 @@ class MainWindow(QtWidgets.QMainWindow):
         controls = QtWidgets.QHBoxLayout()
         self.freq_entry = FreqEntry()
         self.freq_entry.requested.connect(self.tune_to)
-        controls.addWidget(self.freq_entry)
         controls.addWidget(self.band_box)
         controls.addWidget(self.span_box)
         self.blue_box = QtWidgets.QComboBox()
@@ -307,12 +315,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_arm = QtWidgets.QPushButton("Arm rec")
         self.btn_arm.setCheckable(True)
         self.btn_arm.setToolTip("Record audio when a signal appears (same as Settings > Record audio on signal)")
-        self.btn_rec = QtWidgets.QPushButton("Rec")
-        self.btn_rec.setCheckable(True)
-        self.btn_rec.setToolTip("Record audio now, until Rec is clicked again")
-        self.btn_rec.setStyleSheet("QPushButton:checked { background-color: #b03030; color: white; }")
+        self.btn_rec_a = QtWidgets.QPushButton("Rec A")
+        self.btn_rec_a.setCheckable(True)
+        self.btn_rec_a.setToolTip("Record audio now, until Rec A is clicked again")
+        self.btn_rec_a.setStyleSheet("QPushButton:checked { background-color: #b03030; color: white; }")
+        self.btn_rec_iq = QtWidgets.QPushButton("Rec IQ")
+        self.btn_rec_iq.setCheckable(True)
+        self.btn_rec_iq.setToolTip("Record IQ now, until Rec IQ is clicked again (no length limit)")
+        self.btn_rec_iq.setStyleSheet("QPushButton:checked { background-color: #b03030; color: white; }")
         controls.addWidget(self.btn_arm)
-        controls.addWidget(self.btn_rec)
+        controls.addWidget(self.btn_rec_a)
+        controls.addWidget(self.btn_rec_iq)
         controls.addWidget(self.btn_save)
         controls.addWidget(self.mode_btn)
         controls.addWidget(self.btn_marks)
@@ -334,6 +347,17 @@ class MainWindow(QtWidgets.QMainWindow):
         if has_iqc:
             self.act_iqc.setChecked(self.radio.iq_correct)
             self.act_iqc.toggled.connect(self._set_iq_correct)
+        self.place_group = QtGui.QActionGroup(self)           # exclusive: one placement at a time
+        self.place_actions = {}
+        for key, label in (("free", "Tuned frequency: free"),
+                           ("centre", "Tuned frequency at centre of display"),
+                           ("left", "Tuned frequency at left edge of display")):
+            a = self.settings_menu.addAction(label)
+            a.setCheckable(True)
+            self.place_group.addAction(a)
+            a.triggered.connect(lambda _=False, k=key: self._set_tune_place(k))
+            self.place_actions[key] = a
+        self.place_actions["free"].setChecked(True)
         self.act_fsk_crc = self.settings_menu.addAction("FSK16: show CRC failures")
         self.act_fsk_crc.setCheckable(True)
         self.act_fsk_crc.setChecked(True)
@@ -341,9 +365,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_iq = self.settings_menu.addAction("Record IQ on signal")
         self.act_iq.setCheckable(True)
         self.act_iq.toggled.connect(self._set_iq)
+        self.act_iq_span = self.settings_menu.addAction("IQ at display span")
+        self.act_iq_span.setCheckable(True)
+        self.act_iq_span.toggled.connect(self._set_iq_span)
         self.act_aud = self.settings_menu.addAction("Record audio on signal")
         self.act_aud.setCheckable(True)
         self.act_aud.toggled.connect(self._set_audio)
+        self.settings_menu.addSeparator()
+        self.agc_available = hasattr(self.radio, "set_agc")
+        self.act_agc = self.settings_menu.addAction("AGC")
+        self.act_agc.setCheckable(True)
+        self.act_agc.setEnabled(self.agc_available)
+        if self.agc_available:
+            self.act_agc.setChecked(bool(self.radio.agc_on))
+            self.act_agc.toggled.connect(self._set_agc)
+        self.settings_menu.addSeparator()
+        self.act_spur_sub = self.settings_menu.addAction("Subtract spur map")
+        self.act_spur_sub.setCheckable(True)
+        self.act_spur_sub.toggled.connect(self._set_spur_sub)
+        self.act_spur_make = self.settings_menu.addAction("Make spur map (144-148 MHz)...")
+        self.act_spur_make.triggered.connect(lambda _=False: self._make_spur_map())
+        self.act_spur_show = self.settings_menu.addAction("Show spur map...")
+        self.act_spur_show.triggered.connect(lambda _=False: self._show_spur_map())
         self.settings_menu.addSeparator()
         self.nfft_menu = self.settings_menu.addMenu("FFT size")
         self.nfft_group = QtGui.QActionGroup(self)
@@ -386,9 +429,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_guard = False                                   # Arm rec and the menu item are one setting
         self.btn_arm.toggled.connect(self._arm_toggled)
         self.act_aud.toggled.connect(self._aud_toggled)
-        self.btn_rec.toggled.connect(self._set_rec)
+        self.btn_rec_a.toggled.connect(self._set_rec)
+        self.btn_rec_iq.toggled.connect(self._set_rec_iq)
         self.act_raw.toggled.connect(self._on_raw_toggled)
         self.spec.setLabel("left", "Power" if self.act_raw.isChecked() else "SNR", units="dB")
+        # small triangle hanging from the top edge of the spectrum, at the tuned frequency
+        self.tune_mark = pg.ScatterPlotItem(symbol="t", size=10, pxMode=True,
+                                            brush=pg.mkBrush("#ffa000"), pen=None)
+        self.tune_mark.setZValue(10)
+        self.spec.addItem(self.tune_mark)
+
+        # small red dots near the top of the spectrum: the frequencies where the spur map is subtracted
+        self.spur_mark_item = pg.ScatterPlotItem(symbol="o", size=5, pxMode=True,
+                                                 brush=pg.mkBrush("#ff2020"), pen=None)
+        self.spur_mark_item.setZValue(9)
+        self.spec.addItem(self.spur_mark_item)
 
         # Small titles above the controls, in the top margin. Each is no wider than its control.
         self._titles = []
@@ -399,7 +454,8 @@ class MainWindow(QtWidgets.QMainWindow):
             (self.btn_peak_reset, ("Peak",)),
             (self.btn_pause, ("Display", "View")),
             (self.btn_arm, ("Auto rec", "Arm")),
-            (self.btn_rec, ("Manual", "Rec")),
+            (self.btn_rec_a, ("Manual A", "Manual")),
+            (self.btn_rec_iq, ("Manual IQ", "Manual")),
             (self.btn_save, ("Save",)),
             (self.mode_btn, ("Mode",)),
             (self.floor_slider, ("Background",)),
@@ -432,6 +488,71 @@ class MainWindow(QtWidgets.QMainWindow):
         status_row.addWidget(self.msg, 1)
         status_row.addWidget(self.version_label)
 
+        # --- audio out: a row under the controls, starting just right of the frequency entry
+        self.speaker = None                 # Speaker while audio out is on
+        self.spk_stream = None              # sounddevice output stream while audio out is on
+        self._spk_tune = None               # tuning the speaker last started from
+        self._spk_stat_t = 0.0              # when the level readout was last refreshed
+        self.btn_audio = QtWidgets.QToolButton()
+        self.btn_audio.setCheckable(True)
+        self.btn_audio.setAutoRaise(False)
+        self.btn_audio.setIcon(self.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_MediaVolume))
+        self.btn_audio.setToolTip("Audio out: play the tuned signal through the chosen output device")
+        self.btn_audio.toggled.connect(self._set_audio_out)
+        self.audio_mode_box = QtWidgets.QComboBox()
+        self.audio_mode_box.addItem("FM", "FM")
+        self.audio_mode_box.addItem("AM", "AM")
+        self.audio_mode_box.addItem("USB", "USB")
+        self.audio_mode_box.addItem("LSB", "LSB")
+        self.audio_mode_box.setToolTip("Demodulation: FM (15 kHz), AM (6 kHz), USB or LSB (300 Hz to 3.3 kHz)")
+        self.audio_mode_box.currentIndexChanged.connect(self._on_audio_mode)
+        self.audio_dev_box = QtWidgets.QComboBox()
+        self.audio_dev_box.setFixedWidth(240)
+        self.audio_dev_box.setToolTip("Output device for the audio")
+        self._fill_audio_devices()
+        self.audio_dev_box.currentIndexChanged.connect(self._on_audio_device)
+        self.audio_vol = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.audio_vol.setRange(0, 100)
+        self.audio_vol.setValue(100)
+        self.audio_vol.setFixedWidth(110)
+        self.audio_vol.setToolTip("Audio volume")
+        self.audio_vol.valueChanged.connect(self._on_audio_volume)
+        self.audio_sq = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.audio_sq.setRange(0, 100)
+        self.audio_sq.setValue(0)
+        self.audio_sq.setFixedWidth(110)
+        self.audio_sq.valueChanged.connect(self._on_audio_squelch)
+        self._on_audio_squelch(0)
+        sq_label = QtWidgets.QLabel("Squelch")
+        sq_label.setStyleSheet("color: #606060;")
+        self.audio_vu = QtWidgets.QProgressBar()
+        self.audio_vu.setRange(0, 100)
+        self.audio_vu.setValue(0)
+        self.audio_vu.setTextVisible(False)
+        self.audio_vu.setFixedWidth(150)
+        self.audio_vu.setFixedHeight(12)
+        self.audio_vu.setToolTip("Audio level into the output device: -60 to 0 dBFS, rms, smoothed")
+        self.audio_db = QtWidgets.QLabel("off")
+        self.audio_db.setStyleSheet("color: #606060;")
+        self.audio_db.setFixedWidth(64)
+        audio_row = QtWidgets.QHBoxLayout()
+        audio_row.setContentsMargins(0, 0, 0, 0)
+        audio_row.setSpacing(6)
+        audio_row.addWidget(self.btn_audio)
+        audio_row.addWidget(self.audio_mode_box)
+        audio_row.addWidget(self.audio_dev_box)
+        audio_row.addWidget(self.audio_vu)
+        audio_row.addWidget(self.audio_db)
+        audio_row.addWidget(self.audio_vol)
+        audio_row.addSpacing(12)
+        audio_row.addWidget(sq_label)
+        audio_row.addWidget(self.audio_sq)
+        self.audio_stat = QtWidgets.QLabel("")
+        self.audio_stat.setStyleSheet("color: #606060;")
+        audio_row.addSpacing(12)
+        audio_row.addWidget(self.audio_stat)
+        audio_row.addStretch(1)
+
         for pw in (self.spec, self.wf_plot):
             pw.getAxis("left").setWidth(60)             # fixed left-axis width
         self.spec.disableAutoRange(axis="y")            # stop y-autoranging from changing labels
@@ -449,7 +570,17 @@ class MainWindow(QtWidgets.QMainWindow):
         wf_row.addWidget(self.count_plot)
         central = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(central)
-        lay.addLayout(controls)
+        # the frequency entry sits at the left; the button row and the audio row stack to its right,
+        # so the two rows together are no taller than the frequency entry
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(self.freq_entry)
+        right = QtWidgets.QVBoxLayout()
+        right.setSpacing(4)
+        right.insertSpacing(0, 5)           # headers, buttons and second line move down 5 px
+        right.addLayout(controls)
+        right.addLayout(audio_row)
+        top.addLayout(right, 1)
+        lay.addLayout(top)
         lay.addLayout(spec_row, 1)
         lay.addLayout(wf_row, 2)
         lay.addLayout(status_row)
@@ -496,6 +627,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.wwv_win = WwvStatsWindow(capture_fn=self.save_wwv_capture,
                                       onset_log_fn=self.set_onset_log)
 
+        self.spur_sweep = None          # SpurSweep while a spur map is being made
+        self.spur_agc_prev = None       # AGC setting to restore after a sweep, or None if the radio has no AGC control
+        self.spur_meta = None           # metadata of the current spur map, or None
+        self.spur_lines = None          # linear power of the current map's spur points
+        self.spur_sub_on = False        # Subtract spur map
+        self._load_spur_map_file()
+
         self._configure(settle=False)
         self._refresh()
 
@@ -526,6 +664,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                     "border: 1px solid #00c8ff; color: #00c8ff;")
         self.spec.scene().sigMouseMoved.connect(self._on_spec_hover)
         self.spec.viewport().installEventFilter(self)
+        self.spec_pick_hz = None            # frequency a left click on the readout tunes to (100 Hz steps)
         self.spec_marker = pg.ScatterPlotItem(symbol="o", size=12, pen=pg.mkPen("w", width=2),
                                               brush=pg.mkBrush(0, 0, 0, 0))
         self.spec_marker.setVisible(False)
@@ -547,8 +686,77 @@ class MainWindow(QtWidgets.QMainWindow):
             self._iq_log(self.aud.close())
         if self.fsk is not None:
             self._iq_log(self.fsk.close())
+        self._stop_speaker()
         self._detach_filters()
         super().closeEvent(ev)
+
+    # ---- audio out: AM or FM demodulation of the tuned IQ to a sound device
+    def _fill_audio_devices(self):
+        self.audio_dev_box.clear()
+        self.audio_dev_box.addItem("System default", None)
+        try:
+            import sounddevice as sd
+            for i, dev in enumerate(sd.query_devices()):
+                if dev["max_output_channels"] > 0:
+                    self.audio_dev_box.addItem(dev["name"], i)
+        except Exception:
+            pass                        # no PortAudio: only the default device is offered; start reports errors
+
+    def _set_audio_out(self, on):
+        if not on:
+            self._stop_speaker()
+            return
+        if self.rate % SPK_RATE:
+            self.msg.setText(f"Audio out needs a receiver rate that is a multiple of {SPK_RATE // 1000} kS/s")
+            self.btn_audio.setChecked(False)
+            return
+        try:
+            import sounddevice as sd
+            self._stop_speaker()
+            self.speaker = Speaker(self.ring, self.rate, self.audio_mode_box.currentData())
+            self.speaker.volume = self.audio_vol.value() / 100.0
+            self._on_audio_squelch(self.audio_sq.value())
+            self._spk_tune = self.tune_hz
+            self.spk_stream = sd.OutputStream(samplerate=SPK_RATE, channels=1, dtype="float32",
+                                              device=self.audio_dev_box.currentData(),
+                                              callback=self._spk_callback)
+            self.spk_stream.start()
+        except Exception as exc:
+            self._stop_speaker()
+            self.msg.setText(f"Audio out failed: {exc}")
+            self.btn_audio.setChecked(False)
+
+    def _spk_callback(self, outdata, frames, _time, _status):
+        spk = self.speaker
+        outdata[:, 0] = spk.pull(frames) if spk is not None else 0.0
+
+    def _stop_speaker(self):
+        stream, self.spk_stream = self.spk_stream, None
+        if stream is not None:
+            stream.stop()               # the callback has finished before stop() returns
+            stream.close()
+        self.speaker = None
+        self.audio_stat.setText("")
+        self.audio_vu.setValue(0)
+        self.audio_db.setText("off")
+
+    def _on_audio_mode(self, _i):
+        if self.speaker is not None:
+            self.speaker.set_mode(self.audio_mode_box.currentData())
+
+    def _on_audio_device(self, _i):
+        if self.btn_audio.isChecked():
+            self._set_audio_out(True)   # reopen on the new device
+
+    def _on_audio_squelch(self, v):
+        thr = None if v == 0 else -80.0 + 0.6 * v       # 0 is off; 1 to 100 maps to -80 to -20 dBFS
+        self.audio_sq.setToolTip("Squelch: off" if thr is None else f"Squelch: audio opens above {thr:.0f} dBFS")
+        if self.speaker is not None:
+            self.speaker.squelch_db = thr
+
+    def _on_audio_volume(self, v):
+        if self.speaker is not None:
+            self.speaker.volume = v / 100.0
 
     # ---- settings file: written on exit, read on start (load_settings and main)
     def settings_dict(self):
@@ -574,6 +782,11 @@ class MainWindow(QtWidgets.QMainWindow):
             "time_average": self.act_avg.isChecked(),
             "background_percent": self.floor_slider.value(),
             "fsk_show_crc_failures": self.act_fsk_crc.isChecked(),
+            "audio_mode": self.audio_mode_box.currentData(),
+            "audio_volume": self.audio_vol.value(),
+            "audio_squelch": self.audio_sq.value(),
+            "tune_place": self.tune_place,
+            "iq_span": self.act_iq_span.isChecked(),
             "fft_size": self.an.nfft,
         }
 
@@ -592,6 +805,12 @@ class MainWindow(QtWidgets.QMainWindow):
             v = saved.get(key)
             return v if isinstance(v, typ) else None
         self.manual_tuned = True
+        place = get("tune_place", str)
+        if place is None and get("center_tune", bool):      # saved by 0.52.0
+            place = "centre"
+        if place in self.place_actions:                     # before any mode is entered, so every window follows it
+            self.place_actions[place].setChecked(True)
+            self._set_tune_place(place)
         mode = get("mode", str)
         if mode in ("FT8", "FT4") and not decode_allowed:
             mode = "Off"
@@ -615,6 +834,18 @@ class MainWindow(QtWidgets.QMainWindow):
         crc_show = get("fsk_show_crc_failures", bool)
         if crc_show is not None:
             self.act_fsk_crc.setChecked(crc_show)
+        amode = get("audio_mode", str)
+        if amode is not None and self.audio_mode_box.findData(amode) >= 0:
+            self.audio_mode_box.setCurrentIndex(self.audio_mode_box.findData(amode))
+        avol = get("audio_volume", (int, float))
+        if avol is not None:
+            self.audio_vol.setValue(max(0, min(100, round(avol))))
+        asq = get("audio_squelch", (int, float))
+        if asq is not None:
+            self.audio_sq.setValue(max(0, min(100, round(asq))))
+        ispan = get("iq_span", (bool,))
+        if ispan is not None:
+            self.act_iq_span.setChecked(bool(ispan))
         # Entering CW, FM or WWV sets its own narrow window, so the saved window is put back last
         center, span = get("center_mhz", (int, float)), get("span_khz", (int, float))
         if center is not None and span is not None and span > 0:
@@ -682,7 +913,31 @@ class MainWindow(QtWidgets.QMainWindow):
         self.span_box.blockSignals(False)
 
     # ---- configuration
+    def _fft_for_span(self):
+        """FFT size for the displayed span: the user's choice, raised below 3 kHz so the bins are finer than the
+        span allows at the chosen size. Capped at 65536 points, which keeps the spectrum updating."""
+        if self._spur_applied():
+            return SPUR_NFFT                # the spur map's FFT size, so its bins match the display
+        if self.span_hz >= 3000.0:
+            return self.fft_user
+        need = self.rate * 100.0 / max(self.span_hz, 1.0)
+        size = 1
+        while size < need and size < 65536:
+            size *= 2
+        return max(self.fft_user, min(size, 65536))
+
     def _configure(self, settle):
+        if not hasattr(self, "fft_user"):
+            self.fft_user = self.an.nfft    # the FFT size the user chose, before any narrow-span change
+        want = self._fft_for_span()
+        if want != self.an.nfft:
+            self.an.set_nfft(want)
+            self.row_s = self.an.row_s
+            self.cfg_version += 1
+        if self.tune_place == "centre":
+            self.disp_off = 0           # every window change passes through here, so the placement is kept
+        elif self.tune_place == "left":
+            self.disp_off = round(self.span_hz / 2)     # the window starts at the tuned frequency
         self._flush_tracks()            # a new frequency axis ends any transmission in progress
         self.spec_y = None              # refit the spectrum axis to the new span
         half = self.rate / 2
@@ -696,13 +951,24 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cw.set_window(self.tune_hz, lo, hi)
         self._iq_window()
 
+    def _update_tune_mark(self):
+        (x0, x1), (y0, y1) = self.spec.viewRange()
+        self.tune_mark.setData([self.tune_hz / 1e3], [y1 - 0.03 * (y1 - y0)])
+
+    def _set_tune_place(self, place):
+        self.tune_place = place
+        self.cfg_version += 1
+        self._configure(settle=False)
+        self._refresh()
+        self.msg.setText("")
+
     def _refresh(self):
         self.off_axis.tune_hz = float(self.tune_hz)     # audio offset is measured from the dial
         self.off_axis.picture = None
         self.spec.setXRange(self.f0, self.f1, padding=0)
         self.wf_plot.setXRange(self.f0, self.f1, padding=0)
         self.freq_entry.set_hz(self.tune_hz)
-        self.setWindowTitle(f"{self.radio.name}  {self.tune_hz / 1e6:.6f} MHz")
+        self.setWindowTitle(f"drec1  {self.radio.name}  {self.tune_hz / 1e6:.6f} MHz")
         clipped = self.span_hz > FT8_AUDIO_MAX_SPAN
         self.status.setText(
             f"{self.rate / 1e3:.0f} kS/s   FFT {self.an.nfft} "
@@ -1229,9 +1495,12 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---- IQ recording: armed from Settings; watches the displayed span, wherever the receiver is tuned
     def _set_iq(self, on):
         if on:
-            self.iq = IqRecorder(self.ring, self.rate, os.getcwd())
-            self._iq_window()
+            if self.iq is None:                  # an open Rec IQ recording is kept
+                self.iq = IqRecorder(self.ring, self.rate, os.getcwd(), threaded=True)
+                self._iq_window()
             self.msg.setText("IQ recorder armed: waiting for a signal above the background")
+        elif self.iq is not None and self.iq.manual:
+            self.msg.setText("IQ recorder disarmed; Rec IQ keeps recording")
         else:
             lines = self.iq.close() if self.iq is not None else []
             self.iq = None
@@ -1286,16 +1555,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             self.msg.setText("audio recorder armed: waiting for a signal above the background")
         elif self.aud is not None and self.aud.manual:
-            self.msg.setText("audio recorder disarmed; Rec keeps recording")
+            self.msg.setText("audio recorder disarmed; Rec A keeps recording")
         else:
             self._close_audio("audio recorder off")
 
     def _set_rec(self, on):
-        """Rec button: record audio now, until clicked again. Shares the audio recorder with Arm rec."""
+        """Rec A button: record audio now, until clicked again. Shares the audio recorder with Arm rec."""
         if on:
             err = self._ensure_audio()
             if err:
-                self.btn_rec.setChecked(False)
+                self.btn_rec_a.setChecked(False)
                 self.msg.setText(err)
                 return
             self._iq_log(self.aud.set_manual(True))
@@ -1307,11 +1576,38 @@ class MainWindow(QtWidgets.QMainWindow):
             else:
                 self._close_audio("Rec off")
 
+    def _set_rec_iq(self, on):
+        """Rec IQ button: record IQ now, until clicked again. Shares the IQ recorder with Settings > Record IQ on signal."""
+        if on:
+            if self.iq is None:
+                self.iq = IqRecorder(self.ring, self.rate, os.getcwd(), threaded=True)
+                self._iq_window()
+            self._iq_log(self.iq.set_manual(True))
+            self.msg.setText("recording IQ until Rec IQ is clicked again")
+        elif self.iq is not None:
+            self._iq_log(self.iq.set_manual(False))
+            if self.act_iq.isChecked():
+                self.msg.setText("Rec IQ off: IQ recorder still armed")
+            else:
+                self._iq_log(self.iq.close())
+                self.iq = None
+                self.msg.setText("Rec IQ off")
+
+    def _iq_span_on(self):
+        return getattr(self, "act_iq_span", None) is not None and self.act_iq_span.isChecked()
+
+    def _set_iq_span(self, on):
+        """Settings > IQ at display span: IQ files are resampled to the displayed span. Open recordings are
+        closed and reopened at the new setting."""
+        self._iq_window()
+        self.msg.setText("IQ recordings at display span" if on else "IQ recordings at full receiver rate")
+
     def _iq_window(self):
         """Pass the tuning and displayed span to the recorders. A change restarts them."""
         half = self.span_hz / 2
         if self.iq is not None:
-            self._iq_log(self.iq.retarget(self.tune_hz, self.disp_off - half, self.disp_off + half))
+            self._iq_log(self.iq.retarget(self.tune_hz, self.disp_off - half, self.disp_off + half,
+                                          self._iq_span_on()))
         if self.aud is not None:
             self._iq_log(self.aud.retarget(self.tune_hz, self.disp_off - half, self.disp_off + half))
         if self.fsk is not None:
@@ -1325,6 +1621,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---- Settings: FFT size, applied in place
     def _on_nfft_action(self, n):
         """The waterfall and the background average start again. Frequency, span, band and mode are kept."""
+        self.fft_user = n
         if n == self.an.nfft:
             return
         self.an.set_nfft(n)
@@ -1375,6 +1672,22 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.an.peak_db = None
 
+    def _update_spur_marks(self):
+        """Red dots just below the top of the spectrum plot, one at each frequency where the spur map is
+        subtracted. Drawn in data coordinates like the tune triangle, at a fixed fraction of the current
+        view height below the top edge, so they stay at the top whatever the dB range."""
+        try:
+            marks = self.an.spur_marks if self._spur_applied() else None
+            if marks is None or len(marks) == 0:
+                self.spur_mark_item.setData([], [])
+                return
+            (x0, x1), (y0, y1) = self.spec.viewRange()
+            self.spur_mark_item.setData(np.asarray(marks, dtype=float),
+                                        np.full(len(marks), y1 - 0.08 * (y1 - y0)))
+        except Exception as e:                        # report instead of stopping the display tick
+            self.spur_mark_item.setData([], [])
+            self.msg.setText(f"Spur marks failed: {e}")
+
     def _fit_spec_y(self, spec_db, blue):
         """Raw power: fit the spectrum axis to the traces. The floor is 5 dB below the 5th percentile
         of the live trace in the current span; the top sits 5 dB above the highest trace."""
@@ -1386,6 +1699,176 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.spec_y is None or abs(lo - self.spec_y[0]) > 3 or abs(hi - self.spec_y[1]) > 3:
             self.spec_y = (lo, hi)                      # small changes are ignored: no label jitter
             self.spec.setYRange(lo, hi, padding=0)
+
+    # ---- spur map: sweep 144-148 MHz to record the receiver's own spurs, then subtract them from the display
+    def _spur_applied(self):
+        return bool(self.spur_sub_on and self.spur_lines is not None)
+
+    def _push_spur(self):
+        if self._spur_applied():
+            self.an.set_spur(self.spur_lines, self.spur_meta["lo_hz"], self.spur_meta["df_hz"])
+        else:
+            self.an.set_spur(None, 0.0, 1.0)
+
+    def _set_agc(self, on):
+        """Settings > AGC. With AGC off the attenuator setting applies; the averages restart at the new level."""
+        self.radio.set_agc(on)
+        self._configure(settle=True)
+        self.msg.setText(f"AGC {'on' if on else 'off'}")
+
+    def _set_agc_checked(self, on):
+        self.act_agc.blockSignals(True)
+        self.act_agc.setChecked(on)
+        self.act_agc.blockSignals(False)
+
+    def _set_spur_checked(self, on):
+        self.act_spur_sub.blockSignals(True)
+        self.act_spur_sub.setChecked(on)
+        self.act_spur_sub.blockSignals(False)
+
+    def _load_spur_map_file(self):
+        """Startup: use spur_map.npz from the working directory when it was made at this sample rate and FFT size."""
+        path = os.path.join(os.getcwd(), SPUR_FILE)
+        if not os.path.exists(path):
+            return
+        try:
+            lines, meta = load_map(path)
+        except Exception as e:
+            self.msg.setText(f"Spur map not loaded: {e}")
+            return
+        if abs(float(meta.get("rate_hz", 0)) - self.rate) > 0.5 or int(meta.get("nfft", 0)) != SPUR_NFFT:
+            self.msg.setText(f"Spur map was made at {meta.get('rate_hz')} S/s, FFT {meta.get('nfft')}: subtraction off")
+            return
+        self.spur_meta = meta
+        self.spur_lines = lines
+        self.spur_sub_on = True
+        self._set_spur_checked(True)
+        self._push_spur()
+        gain = getattr(self.radio, "gain_label", "unknown")
+        if meta.get("gain") != gain:
+            self.msg.setText(f"Spur map was made with {meta.get('gain')}, now {gain}: subtracting anyway")
+
+    def _set_spur_sub(self, on):
+        if on and self.spur_meta is None:
+            self._set_spur_checked(False)
+            self.msg.setText("No spur map yet: use Make spur map in Settings")
+            return
+        self.spur_sub_on = on
+        self._push_spur()
+        self._configure(settle=False)
+        self._refresh()
+        self.msg.setText("Spur map subtracted from the display" if on else "Spur map not subtracted")
+
+    def _spur_tune(self, hz):
+        return bool(self.radio.can_tune(hz) and self.radio.set_freq(hz))
+
+    def _make_spur_map(self):
+        if self.spur_sweep is not None:            # the same command cancels a sweep in progress
+            self.spur_sweep.cancel()
+            self._finish_spur()
+            return
+        n = len(sweep_centres(self.rate))
+        minutes = n * (SPUR_DWELL_S + SPUR_SETTLE_S) / 60.0
+        text = ("Connect a 50 ohm load in place of the antenna, then press OK.\n\n"
+                f"The receiver will step across 144-148 MHz in {n} windows, about {minutes:.1f} minutes. "
+                "The live display pauses meanwhile; the same menu item cancels. "
+                "AGC is switched off for the sweep and restored afterwards.")
+        ok = QtWidgets.QMessageBox.question(self, "Make spur map", text,
+                                            QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel)
+        if ok != QtWidgets.QMessageBox.Ok:
+            return
+        self.spur_agc_prev = None
+        if self.agc_available:                      # a map at changing gain is meaningless
+            self.spur_agc_prev = self.radio.agc_on
+            self.radio.set_agc(False)
+            self._set_agc_checked(False)
+            self.act_agc.setEnabled(False)
+        self.spur_sweep = SpurSweep(self.ring, self.rate, self._spur_tune)
+        self.act_spur_make.setText("Cancel spur map")
+        if self.spur_sweep.done:                    # the first window could not be tuned
+            self._finish_spur()
+            return
+        self.msg.setText(f"Spur map: window 1 of {n}")
+
+    def _show_spur_map(self):
+        """Settings > Show spur map: the map in memory (loaded or just made), whether or not it is subtracted."""
+        if self.spur_lines is None or self.spur_meta is None:
+            self.msg.setText("No spur map yet: use Make spur map first")
+            return
+        self.spur_win = SpurMapWindow(self.spur_lines, self.spur_meta, os.path.join(os.getcwd(), SPUR_LOG))
+        self.spur_win.show()
+        self.spur_win.raise_()
+
+    def _spur_tick(self):
+        sw = self.spur_sweep
+        sw.process()
+        if sw.done:
+            self._finish_spur()
+        else:
+            samp, med = sw.last_stats
+            last = "" if sw.i == 0 else f"; last window: samples {samp:.1f} dB, median {med:.1f} dB"
+            self.msg.setText(f"Spur map: window {sw.i + 1} of {len(sw.centres)}, "
+                             f"{sw.centres[sw.i] / 1e6:.3f} MHz{last}")
+
+    def _finish_spur(self):
+        sw = self.spur_sweep
+        self.spur_sweep = None
+        self.act_spur_make.setText("Make spur map (144-148 MHz)...")
+        if self.spur_agc_prev is not None:
+            self.radio.set_agc(self.spur_agc_prev)
+            self.spur_agc_prev = None
+        if self.agc_available:
+            self._set_agc_checked(bool(self.radio.agc_on))
+            self.act_agc.setEnabled(True)
+        if not self.radio.set_freq(self.tune_hz):
+            self.msg.setText("Tuning back to the chosen frequency failed")
+        npts = None
+        if sw.windows_done == 0:
+            msg = sw.error or "Spur map cancelled"
+        else:
+            meta = {
+                "rate_hz": self.rate, "nfft": SPUR_NFFT, "df_hz": sw.df,
+                "lo_hz": SPUR_BAND_LO_HZ, "hi_hz": SPUR_BAND_HI_HZ,
+                "gain": getattr(self.radio, "gain_label", "unknown"),
+                "made_utc": datetime.utcnow().isoformat(timespec="seconds"),
+                "windows_done": sw.windows_done, "windows_total": len(sw.centres),
+                "complete": sw.windows_done == len(sw.centres) and sw.error is None,
+            }
+            lines = spur_lines(sw.grid, sw.df)
+            npts = int(np.count_nonzero(lines))
+            try:
+                save_map(os.path.join(os.getcwd(), SPUR_FILE), lines, meta)
+            except OSError as e:
+                msg = f"Spur map not saved: {e}"
+            else:
+                self.spur_meta = meta
+                self.spur_lines = lines
+                self.spur_sub_on = True
+                self._set_spur_checked(True)
+                msg = (f"Spur map saved to {SPUR_FILE}: {sw.windows_done} of {len(sw.centres)} windows, "
+                       f"{sw.df:.2f} Hz grid" + ("" if meta["complete"] else " (partial)"))
+        self._write_spur_log(sw, npts)
+        self._push_spur()
+        self._configure(settle=True)
+        self._refresh()
+        self.msg.setText(f"{msg}; per-window log in {SPUR_LOG}")
+
+    def _write_spur_log(self, sw, npts):
+        """Diagnostic log of the sweep, one line per window, written beside spur_map.npz."""
+        gain = getattr(self.radio, "gain_label", "unknown")
+        head = (f"drec1 {VERSION} spur sweep {datetime.now().isoformat(timespec='seconds')}  "
+                f"rate {self.rate} S/s  gain {gain}  windows {sw.windows_done} of {len(sw.centres)}")
+        try:
+            with open(os.path.join(os.getcwd(), SPUR_LOG), "w") as f:
+                f.write(head + "\n")
+                for line in sw.log:
+                    f.write(line + "\n")
+                if sw.error:
+                    f.write(f"error: {sw.error}\n")
+                if npts is not None:
+                    f.write(f"spur points stored: {npts}\n")
+        except OSError as e:
+            self.msg.setText(f"Spur log not written: {e}")
 
     # ---- control callbacks
     def retune(self, delta_hz):
@@ -1483,11 +1966,31 @@ class MainWindow(QtWidgets.QMainWindow):
         if obj is self.spec.viewport():
             if ev.type() == QtCore.QEvent.Type.Leave:
                 self._hide_spec_readout()
+            elif (ev.type() == QtCore.QEvent.Type.MouseButtonPress
+                  and ev.button() == QtCore.Qt.MouseButton.LeftButton
+                  and self.spec_pick_hz is not None):
+                if self.mode not in ("FT8", "FT4"):     # the FT8 and FT4 dials stay where they are
+                    self.tune_to(self.spec_pick_hz)
+                self._hide_spec_readout()
         return super().eventFilter(obj, ev)
 
     def _hide_spec_readout(self):
+        self.spec_pick_hz = None
         self.spec_pop.hide()
         self.spec_marker.setVisible(False)
+
+    @staticmethod
+    def _peak_khz(x, y, i):
+        """Frequency in kHz of the peak at bin i: parabolic interpolation over the neighbouring bins,
+        rounded to 1 Hz."""
+        if 0 < i < len(x) - 1:
+            a, b, c = float(y[i - 1]), float(y[i]), float(y[i + 1])
+            den = a - 2.0 * b + c
+            if den < 0.0:
+                d = min(0.5, max(-0.5, 0.5 * (a - c) / den))
+                step = float(x[i + 1] - x[i]) if d > 0 else float(x[i] - x[i - 1])
+                return round((float(x[i]) + d * step) * 1e3) / 1e3
+        return round(float(x[i]) * 1e3) / 1e3
 
     def _on_spec_hover(self, scene_pos):
         vb = self.spec.getViewBox()
@@ -1504,8 +2007,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._hide_spec_readout()
             return
         i = idx[int(np.argmax(y_data[idx]))]
+        f_khz = self._peak_khz(x_data, y_data, i)
+        if self.span_hz < 3000.0:                          # below 3 kHz a click tunes to the exact peak
+            self.spec_pick_hz = int(round(f_khz * 1e3))
+        else:
+            self.spec_pick_hz = int(round(x_data[i] * 1e3 / 100.0)) * 100     # 100 Hz steps
         unit = "(raw)" if self.an.raw else "(SNR)"
-        self.spec_pop.setText(f"{x_data[i] / 1000.0:.4f} MHz   {y_data[i]:+.1f} dB {unit}")
+        f_mhz = f_khz / 1000.0                             # the report: 1 Hz
+        self.spec_pop.setText(f"{f_mhz:.6f} MHz   {y_data[i]:+.1f} dB {unit}")
         self.spec_marker.setData([x_data[i]], [y_data[i]])
         self.spec_marker.setVisible(True)
         self.spec_pop.adjustSize()
@@ -1881,7 +2390,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._start_decode(prev_b, prev_idx, prev_ver)
             self.cur_slot = (slot_b, self._index_at(now, slot_b), self.cfg_version)
 
-        rows_db, spec_db = self.an.process()
+        if self.spur_sweep is not None:
+            self._spur_tick()
+            rows_db, spec_db = None, None
+        else:
+            rows_db, spec_db = self.an.process()
         if rows_db is not None:
             self.newest_wall = time.time() - self.an.nfft / (2.0 * self.rate)
             self._update_wf_clock()
@@ -1890,6 +2403,19 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.wwv_on and self.wwv is not None:
             for rec in self.wwv.process():
                 self._on_wwv_minute(rec)
+        self._update_tune_mark()
+        if self.speaker is not None:
+            db = self.speaker.level_db()
+            self.audio_vu.setValue(int(round(min(100.0, max(0.0, (db + 60.0) / 60.0 * 100.0)))))
+            self.audio_db.setText("--" if db < -90.0 else f"{db:.0f} dBFS")
+            now = time.time()
+            if now - self._spk_stat_t >= 1.0:       # level readout, once a second
+                self._spk_stat_t = now
+                self.audio_stat.setText(self.speaker.status())
+            if self.tune_hz != self._spk_tune:      # a retune moves the signal: restart the stream position
+                self._spk_tune = self.tune_hz
+                self.speaker.reset()
+            self.speaker.process()
         if self.fsk is not None:
             frames, msgs = self.fsk.process()
             self._iq_log(msgs)
@@ -1901,7 +2427,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.cw_kind == "FM" and self.fm_plot is not None and self.fm_plot.isVisible():
                 self.fm_plot.update_from(self.cw, self.ring.total)
         if self.iq is not None:
-            self._iq_log(self.iq.process())
+            self._iq_log(self.iq.take_log())
         if self.aud is not None:
             self._iq_log(self.aud.process())
         if self.an.skip_tx:
@@ -1933,6 +2459,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.levels = (float(lo), hi)                # frozen after this
 
             self.spec_curve.setData(self.an.freq_khz, spec_db)
+            self._update_spur_marks()
             blue = self.an.peak_db if self.blue_mode in ("peak", "txskip") else self.an.spec_avg_db
             if blue is not None:
                 self.spec_avg_curve.setData(self.an.freq_khz, blue)

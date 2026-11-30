@@ -46,6 +46,10 @@ class Analyzer:
         self.skip_tx = False      # Tx Test mode
         self.tx = None          # TxDetector, made by configure()
 
+        self.spur = None        # (lines, lo_hz, df) of an applied spur map, or None
+        self.spur_sub = None    # per displayed bin: linear power of the spur map to subtract
+        self.spur_marks = None  # displayed frequencies (kHz) where the spur map is subtracted
+
     def set_avg(self, on):
         """Time-average the waterfall over avg_s seconds, or show each row's own power."""
         self.avg_on = on
@@ -89,6 +93,49 @@ class Analyzer:
             self.next_pos = self.ring.total + int(settle_s * self.rate)
         else:
             self.next_pos = None
+        self.spur_sub = self._spur_sub(tune_hz)
+        self.spur_marks = self._spur_marks()
+
+    def set_spur(self, lines, lo_hz, df):
+        """Apply a spur map: linear power on a grid of df Hz starting at lo_hz. None stops subtraction.
+        configure() must follow to bind the map to the displayed bins."""
+        self.spur = None if lines is None else (lines, float(lo_hz), float(df))
+        self.spur_sub = None
+        self.spur_marks = None
+
+    def _spur_sub(self, tune_hz):
+        """Map power for each displayed bin, at the bin's own centre frequency: four-point cubic interpolation
+        between map points, which follows the window's main lobe closely enough to remove a spur."""
+        if self.spur is None or self.keep is None:
+            return None
+        lines, lo_hz, df = self.spur
+        n = len(lines)
+        kk = np.nonzero(self.keep)[0]
+        ratio = (self.rate / self.nfft) / df
+        x = (tune_hz - lo_hz) / df + (kk - self.nfft // 2) * ratio
+        i0 = np.floor(x).astype(np.int64)
+        t = (x - i0).astype(np.float32)
+        ok = (i0 >= 1) & (i0 + 2 < n)
+
+        def pt(o):
+            return lines[np.clip(i0 + o, 0, n - 1)]
+
+        val = (-t * (t - 1) * (t - 2) / 6.0 * pt(-1)
+               + (t + 1) * (t - 1) * (t - 2) / 2.0 * pt(0)
+               - (t + 1) * t * (t - 2) / 2.0 * pt(1)
+               + (t + 1) * t * (t - 1) / 6.0 * pt(2))
+        out = np.zeros(len(kk), dtype=np.float32)
+        out[ok] = np.maximum(val, 0.0)[ok]
+        return out
+
+    def _spur_marks(self):
+        """Frequencies (kHz) of the displayed columns that contain subtracted spur bins."""
+        if self.spur_sub is None:
+            return None
+        n = len(self.spur_sub)
+        m = np.zeros(n + ((-n) % self.group), dtype=bool)
+        m[:n] = self.spur_sub > 0
+        return self.freq_khz[m.reshape(-1, self.group).any(axis=1)]
 
     def reduce(self, p):
         """Average groups of bins along the last axis to limit display width."""
@@ -119,6 +166,8 @@ class Analyzer:
         frames = np.lib.stride_tricks.sliding_window_view(seg, nfft)[::hop]
         X = np.fft.fftshift(np.fft.fft(frames * self.win, axis=1), axes=1)[:, self.keep]
         p = (X.real * X.real + X.imag * X.imag).astype(np.float32)
+        if self.spur_sub is not None:
+            p = np.maximum(p - self.spur_sub, 0.0)           # display only: recordings and decoders read the ring
         pr = self.reduce(p)                                  # (k, ncols) linear power
 
         if self.ema is None:

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import struct
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -15,6 +16,8 @@ from drec1.dsp.ring import RingBuffer
 
 # ---- IQ recorder: triggered raw capture of the displayed span, written as a WAV file
 
+SPAN_HEADROOM = 1.25            # IQ at display span: output rate = 1.25 x the displayed span
+SPAN_ATTEN_DB = 60.0            # stopband attenuation of the span resampler
 IQ_NFFT = 4096                  # trigger statistic FFT: 47 Hz bins at 192 kS/s
 
 IQ_AVG_S = 0.03                 # power is averaged over this before the statistic; short, so the stop is not delayed
@@ -55,7 +58,12 @@ class IqRecorder:
     after the statistic falls back within IQ_OFF_DB of the background, or at IQ_MAX_S.
     Output: WAV (left = I, right = Q, receiver sample rate) and a JSON sidecar."""
 
-    def __init__(self, ring, rate, outdir):
+    def __init__(self, ring, rate, outdir, threaded=False):
+        self._lock = threading.RLock()      # held by every call that touches the recording state
+        self._log = []                      # log lines from the worker thread, taken by take_log()
+        self._progress = 0                  # receiver frames handled by the last block
+        self._run = False
+        self._thread = None
         self.ring = ring
         self.rate = rate
         self.outdir = outdir
@@ -69,21 +77,82 @@ class IqRecorder:
         self.mask = None
         self.tune_hz = 0
         self.lo_off = self.hi_off = 0.0
+        self.manual = False              # Rec IQ button: record continuously, ignoring the signal trigger
+        self._win = None                 # tuning, span and mode last passed to retarget
+        self.span_mode = False           # IQ at display span: record resampled to the displayed span
+        self._span_setup()
         self.rec = None
         self.restart("recorder started")
+        if threaded:                        # the IQ recorder runs on its own thread, off the display thread
+            self._run = True
+            self._thread = threading.Thread(target=self._worker, name="iq-recorder", daemon=True)
+            self._thread.start()
 
-    def retarget(self, tune_hz, lo_off, hi_off):
-        """New tuning or displayed span: the statistic is taken over the new span from scratch."""
+    def retarget(self, tune_hz, lo_off, hi_off, span_mode=False):
+        with self._lock:
+            return self._retarget(tune_hz, lo_off, hi_off, span_mode)
+
+    def _retarget(self, tune_hz, lo_off, hi_off, span_mode=False):
+        """New tuning, displayed span or recording mode: the statistic is taken over the new span from scratch.
+        The window already in use changes nothing, so a recording in progress is not cut short."""
+        win = (int(tune_hz), lo_off, hi_off, bool(span_mode))
+        if win == self._win:
+            return []
+        self._win = win
         self.tune_hz = int(tune_hz)
         self.lo_off, self.hi_off = lo_off, hi_off
+        self.span_mode = bool(span_mode)
+        self._span_setup()
         self.mask = (self.freqs >= lo_off) & (self.freqs <= hi_off)
-        return self.restart("tuning or span changed")
+        return self.restart("tuning, span or recording mode changed")
 
     def close(self):
-        return self.restart("recorder off")
+        self._stop_thread()
+        with self._lock:
+            return self.restart("recorder off")
+
+    def _stop_thread(self):
+        self._run = False
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    def take_log(self):
+        """Log lines the worker thread has produced since the last call."""
+        with self._lock:
+            lines, self._log = self._log, []
+        return lines
+
+    def _worker(self):
+        while self._run:
+            with self._lock:
+                lines = self._process_block()
+                if lines:
+                    self._log.extend(lines)
+                busy = self._progress > 0
+            if not busy:
+                time.sleep(0.01)
+
+    def set_manual(self, on):
+        """Rec IQ button. On: a recording starts now and runs until turned off, whatever the signal does.
+        Off: every sample received so far is written and the file closed. Returns log lines."""
+        with self._lock:
+            if on:
+                self.manual = True
+                return []
+            lines = self.drain()
+            self.manual = False
+            if self.rec is not None:
+                lines += self._finish("Rec IQ off")
+            return lines
 
     def restart(self, reason):
         """Forget the background and the pre-roll. A recording in progress is closed; returns its log lines."""
+        with self._lock:
+            return self._restart(reason)
+
+    def _restart(self, reason):
+        """restart's work, with the lock held."""
         lines = self._finish(reason) if self.rec is not None else []
         self.pos = None
         self.base = 0
@@ -96,10 +165,34 @@ class IqRecorder:
         self.on_run = 0
         self.stop_abs = None
         self.rearm = False
+        self.o_buf = RingBuffer((int((IQ_PRE_S + 3.0) * self.out_rate) + int(200 * self.hop / self.step) + 2)
+                                if self.span_on else 1)     # span mode: resampled stream, pre-roll included
+        pad = self.r_half if self.span_on else 0            # the kernel reads zeros before the first sample
+        self.rs_in = np.zeros(pad, dtype=np.complex128)     # span mode: mixed receiver samples still needed
+        self.rs_u0 = -pad                                   # receiver sample index (from base) of rs_in[0]
+        self.rs_n = 0                                       # receiver samples received since base
+        self.rs_j = 0                                       # next output sample to produce
+        self.mix_ph = 0.0
         return lines
 
     def process(self, now=None):
-        """Read new samples, update the statistic and the recording. Returns log lines."""
+        """Read the next block of new samples (at most 200 FFT frames), update the statistic and the recording.
+        Returns log lines."""
+        with self._lock:
+            return self._process_block(now)
+
+    def drain(self, now=None):
+        """Read every sample received so far, block after block. Returns log lines."""
+        with self._lock:
+            out = []
+            while True:
+                out += self._process_block(now)
+                if self._progress == 0:
+                    return out
+
+    def _process_block(self, now=None):
+        """One block of new samples. The caller holds the lock."""
+        self._progress = 0
         ring, n, hop = self.ring, self.nfft, self.hop
         out = []
         if self.mask is None or not self.mask.any() or ring.total < n:
@@ -114,19 +207,155 @@ class IqRecorder:
         if avail < n:
             return out
         k = min((avail - n) // hop + 1, 200)
+        self._progress = k
         seg = ring.read(self.pos, (k - 1) * hop + n)
         if seg is None:
             return out + self.restart("samples overwritten")
         base_abs = self.pos
         self.pos += k * hop
         self.pre.push(seg[:k * hop])
+        self._span_produce(seg[:k * hop])
         frames = np.lib.stride_tricks.sliding_window_view(seg, n)[::hop] * self.win
         X = np.fft.fftshift(np.fft.fft(frames, axis=1), axes=1)[:, self.mask]
         P = X.real * X.real + X.imag * X.imag
         for i in range(k):
             self._frame(P[i], base_abs + i * hop + n // 2, now, out)
+        if self.manual:                  # Rec IQ: a recording runs whatever the signal does
+            self.stop_abs = None
+            if self.rec is None:             # from the start of this read: nothing received since the click is lost
+                self._open(base_abs, now, out, manual=True)
         out += self._writes()
         return out
+
+    def _span_setup(self):
+        """IQ at display span: the output rate is the display span plus 25 %, rounded up to a multiple of 250 Hz,
+        so the stopband can start at the output's Nyquist frequency and nothing out of band folds into the file.
+        Off, or when the span is nearly the whole receiver bandwidth, the file keeps the receiver rate."""
+        self.span_on = False
+        self.out_rate = self.rate
+        self.step = 1.0
+        self.centre_off = 0.0
+        if not self.span_mode:
+            return
+        span = self.hi_off - self.lo_off
+        out = int(math.ceil(SPAN_HEADROOM * span / 250.0) * 250)
+        R = int(round(self.rate))
+        if span <= 0 or out >= R:
+            return
+        self.span_on = True
+        self.out_rate = out
+        self.step = R / out                               # receiver samples per output sample
+        self.centre_off = 0.5 * (self.lo_off + self.hi_off)
+        p, s = span / 2.0, out / 2.0                      # passband and stopband edges, Hz
+        cut = 0.5 * (p + s) / R                           # kernel cutoff, cycles per receiver sample
+        dw = 2.0 * math.pi * (s - p) / R                  # transition width, radians per receiver sample
+        ntaps = (SPAN_ATTEN_DB - 8.0) / (2.285 * dw) + 1.0
+        L = max(8, int(math.ceil(ntaps / 2.0)))
+        self.r_half, self.r_int = L, R
+        self.r_beta = 0.1102 * (SPAN_ATTEN_DB - 8.7)      # Kaiser window shape for that attenuation
+        self.r_i0 = float(np.i0(self.r_beta))
+        self.r_dphi = -2.0 * math.pi * self.centre_off / R    # mixer: display centre to 0 Hz
+        # Output j sits at receiver sample (j*R)/out, a fraction ((j*R) mod out)/out past its tap. That fraction takes
+        # only out/g values (g = gcd(R, out)), so the kernel row for each is computed once, here.
+        self.r_g = math.gcd(R, out)
+        frac = (np.arange(out // self.r_g) * self.r_g) / out
+        offs = np.arange(-L + 1, L + 1)
+        tau = frac[:, None] - offs[None, :]
+        h = 2.0 * cut * np.sinc(2.0 * cut * tau)
+        h *= np.i0(self.r_beta * np.sqrt(np.clip(1.0 - (tau / L) ** 2, 0.0, None))) / self.r_i0
+        h /= h.sum(axis=1, keepdims=True)
+        self.r_H = h
+
+    def _span_produce(self, x):
+        """Span mode: mix the new receiver samples x so the display centre sits at 0 Hz, then interpolate them to the
+        output rate with the precomputed kernel rows. Output j is at receiver sample (j*R)/out."""
+        if not self.span_on or len(x) == 0:
+            return
+        n = len(x)
+        ph = self.mix_ph + self.r_dphi * np.arange(n)
+        self.mix_ph = float((self.mix_ph + self.r_dphi * n) % (2.0 * math.pi))
+        self.rs_in = np.concatenate([self.rs_in, x.astype(np.complex128) * np.exp(1j * ph)])
+        self.rs_n += n
+        L, R, out = self.r_half, self.r_int, self.out_rate
+        last = self.rs_n - 1                              # newest receiver sample held
+        # outputs whose whole kernel has arrived: (j*R)//out + L <= last, solved in integers
+        j_end = ((last - L + 1) * out - 1) // R + 1
+        if j_end <= self.rs_j:
+            return
+        j = np.arange(self.rs_j, j_end, dtype=np.int64)
+        i0 = (j * R) // out
+        rows = ((j * R) % out) // self.r_g
+        start = i0 - (L - 1) - self.rs_u0                 # buffer index of the first tap of each output
+        W = np.lib.stride_tricks.sliding_window_view(self.rs_in, 2 * L)[start]
+        self.o_buf.push(np.einsum("ij,ij->i", W, self.r_H[rows]).astype(np.complex64))
+        self.rs_j = j_end
+        cut = max(0, ((self.rs_j * R) // out) - L + 1 - self.rs_u0)
+        if cut:
+            self.rs_in = self.rs_in[cut:]
+            self.rs_u0 += cut
+
+    def _rec_full_index(self, rec):
+        """Receiver sample index (ring index) at the write position of a recording."""
+        if rec.get("span"):
+            return int(rec["origin"] + rec["wpos"] * rec["step"])
+        return rec["wpos"]
+
+    def _open_span(self, onset, now, out, manual):
+        """Start a recording at the output rate. The pre-roll comes from the resampled stream."""
+        j_on = int(math.floor((onset - self.base) / self.step))
+        j_pre = 0 if manual else int(IQ_PRE_S * self.out_rate)
+        oldest = max(0, self.o_buf.total - self.o_buf.size)
+        start = max(j_on - j_pre, oldest, 0)
+        t_start = self._wall(int(self.base + start * self.step), now)
+        t_on = self._wall(onset, now)
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(t_start))
+        base = os.path.join(self.outdir, f"iq_{stamp}_{self.tune_hz / 1e3:.0f}kHz_span")
+        path = base + ".wav"
+        f = open(path, "wb")
+        f.write(wav_float_header(self.out_rate, 0))
+        self.rec = {"f": f, "path": path, "base": base, "wpos": start, "n": 0, "lost": 0,
+                    "t_start": t_start, "t_onset": t_on, "manual": manual, "span": True,
+                    "rate": self.out_rate, "origin": self.base, "step": self.step,
+                    "centre_off": self.centre_off}
+        tag = " (Rec IQ)" if manual else ""
+        out.append(f"{iq_utc(t_start)} UTC  IQ recording started{tag}  {self.tune_hz / 1e6:.4f} MHz  "
+                   f"display span at {self.out_rate / 1e3:.1f} kS/s  "
+                   f"carrier at {iq_utc(t_on)}  -> {os.path.basename(path)}")
+
+    def _writes_span(self):
+        """Span mode: write the resampled samples due so far, as _writes does at the receiver rate. Returns log lines."""
+        rec = self.rec
+        max_n = None if rec["manual"] else int(IQ_MAX_S * self.out_rate)
+        stop_o = None if self.stop_abs is None else int(math.ceil((self.stop_abs - self.base) / self.step))
+        end = self.o_buf.total
+        if stop_o is not None:
+            end = min(end, stop_o)
+        if max_n is not None:
+            end = min(end, rec["wpos"] + (max_n - rec["n"]))
+        lo = max(rec["wpos"], self.o_buf.total - self.o_buf.size, 0)
+        hi = end
+        if hi > lo:
+            rec["lost"] += lo - rec["wpos"]
+            data = self.o_buf.read(lo, hi - lo)
+            if data is not None:
+                buf = np.empty((hi - lo, 2), dtype="<f4")
+                buf[:, 0] = data.real
+                buf[:, 1] = data.imag
+                rec["f"].write(buf.tobytes())
+                rec["n"] += hi - lo
+                rec["wpos"] = hi
+                db = rec["n"] * 8
+                rec["f"].seek(4)
+                rec["f"].write(struct.pack("<I", 36 + db))
+                rec["f"].seek(40)
+                rec["f"].write(struct.pack("<I", db))
+                rec["f"].seek(0, 2)
+        if max_n is not None and rec["n"] >= max_n:
+            self.rearm = True
+            return self._finish("reached maximum length")
+        if stop_o is not None and rec["wpos"] >= stop_o:
+            return self._finish("span back at background")
+        return []
 
     def _frame(self, Pi, fc, now, out):
         """One FFT frame: update the averaged spectrum, the statistic and the start and stop decisions.
@@ -174,10 +403,13 @@ class IqRecorder:
         w = self.ring.wall_at(idx, self.rate)
         return w if w is not None else now - (self.pos - idx) / self.rate
 
-    def _open(self, onset, now, out):
-        """Start a recording with its pre-roll: IQ_PRE_S before the onset, as far as the buffer holds it."""
+    def _open(self, onset, now, out, manual=False):
+        """Start a recording with its pre-roll: IQ_PRE_S before the onset, as far as the buffer holds it.
+        A manual recording (Rec IQ) starts at the onset with no pre-roll."""
+        if self.span_on:
+            return self._open_span(onset, now, out, manual)
         oldest = self.base + max(0, self.pre.total - self.pre.size)
-        start = max(onset - self.pre_n, oldest)
+        start = max(onset if manual else onset - self.pre_n, oldest)
         t_start = self._wall(start, now)
         t_on = self._wall(onset, now)
         stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime(t_start))
@@ -186,8 +418,9 @@ class IqRecorder:
         f = open(path, "wb")
         f.write(wav_float_header(self.rate, 0))
         self.rec = {"f": f, "path": path, "base": base, "wpos": start, "n": 0, "lost": 0,
-                    "t_start": t_start, "t_onset": t_on}
-        out.append(f"{iq_utc(t_start)} UTC  IQ recording started  {self.tune_hz / 1e6:.4f} MHz  "
+                    "t_start": t_start, "t_onset": t_on, "manual": manual}
+        tag = " (Rec IQ)" if manual else ""
+        out.append(f"{iq_utc(t_start)} UTC  IQ recording started{tag}  {self.tune_hz / 1e6:.4f} MHz  "
                    f"carrier at {iq_utc(t_on)}  -> {os.path.basename(path)}")
 
     def _writes(self):
@@ -195,11 +428,14 @@ class IqRecorder:
         rec = self.rec
         if rec is None:
             return []
-        max_n = int(IQ_MAX_S * self.rate)
+        if rec.get("span"):
+            return self._writes_span()
+        max_n = None if rec.get("manual") else int(IQ_MAX_S * self.rate)     # Rec IQ: no length limit
         end = self.pos
         if self.stop_abs is not None:
             end = min(end, self.stop_abs)
-        end = min(end, rec["wpos"] + (max_n - rec["n"]))
+        if max_n is not None:
+            end = min(end, rec["wpos"] + (max_n - rec["n"]))
         lo = max(rec["wpos"] - self.base, self.pre.total - self.pre.size, 0)
         hi = end - self.base
         if hi > lo:
@@ -217,7 +453,7 @@ class IqRecorder:
             rec["f"].seek(40)
             rec["f"].write(struct.pack("<I", db))
             rec["f"].seek(0, 2)
-        if rec["n"] >= max_n:
+        if max_n is not None and rec["n"] >= max_n:
             self.rearm = True
             return self._finish("reached maximum length")
         if self.stop_abs is not None and rec["wpos"] >= self.stop_abs:
@@ -229,19 +465,22 @@ class IqRecorder:
         self.rec = None
         self.stop_abs = None
         rec["f"].close()
-        t_end = self._wall(rec["wpos"], time.time())
+        t_end = self._wall(self._rec_full_index(rec), time.time())
         info = {
             "file": os.path.basename(rec["path"]),
             "format": "WAV, 2 channels, 32-bit IEEE float; left = I, right = Q (complex baseband)",
-            "sample_rate_hz": self.rate,
+            "sample_rate_hz": rec.get("rate", self.rate),
             "tune_hz": self.tune_hz,
+            "started_by": "Rec IQ button" if rec.get("manual") else "signal trigger",
+            "display_span_resampled": bool(rec.get("span")),
+            "centre_offset_hz": rec.get("centre_off"),
             "window_lo_hz": self.tune_hz + self.lo_off,
             "window_hi_hz": self.tune_hz + self.hi_off,
             "start_utc": iq_utc(rec["t_start"], iso=True),
             "carrier_onset_utc": iq_utc(rec["t_onset"], iso=True),
             "end_utc": iq_utc(t_end, iso=True),
             "samples": rec["n"],
-            "seconds": rec["n"] / self.rate,
+            "seconds": rec["n"] / rec.get("rate", self.rate),
             "samples_lost": rec["lost"],
             "ended_by": reason,
             "trigger": {"on_db": IQ_ON_DB, "off_db": IQ_OFF_DB, "on_min_s": IQ_ON_MIN_S,
@@ -253,7 +492,7 @@ class IqRecorder:
         except OSError:
             pass
         lost = f", {rec['lost']} samples lost" if rec["lost"] else ""
-        return [f"{iq_utc(t_end)} UTC  IQ recording stopped ({reason})  {rec['n'] / self.rate:.2f} s  "
+        return [f"{iq_utc(t_end)} UTC  IQ recording stopped ({reason})  {rec['n'] / rec.get('rate', self.rate):.2f} s  "
                 f"{os.path.basename(rec['path'])}{lost}"]
 
 
@@ -392,7 +631,7 @@ class AudioRecorder(IqRecorder):
         if on:
             self.manual = True
             return []
-        lines = self.process()           # everything received up to the click, while Rec still holds the file open
+        lines = self.drain()             # everything received up to the click, while Rec still holds the file open
         self.manual = False
         self._demod_new()
         lines += self._write_audio()
