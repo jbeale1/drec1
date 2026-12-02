@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from drec1.dsp.spurmap import spur_sub_values
 from drec1.dsp.txtest import TxDetector
 
 
@@ -109,24 +110,7 @@ class Analyzer:
         if self.spur is None or self.keep is None:
             return None
         lines, lo_hz, df = self.spur
-        n = len(lines)
-        kk = np.nonzero(self.keep)[0]
-        ratio = (self.rate / self.nfft) / df
-        x = (tune_hz - lo_hz) / df + (kk - self.nfft // 2) * ratio
-        i0 = np.floor(x).astype(np.int64)
-        t = (x - i0).astype(np.float32)
-        ok = (i0 >= 1) & (i0 + 2 < n)
-
-        def pt(o):
-            return lines[np.clip(i0 + o, 0, n - 1)]
-
-        val = (-t * (t - 1) * (t - 2) / 6.0 * pt(-1)
-               + (t + 1) * (t - 1) * (t - 2) / 2.0 * pt(0)
-               - (t + 1) * t * (t - 2) / 2.0 * pt(1)
-               + (t + 1) * t * (t - 1) / 6.0 * pt(2))
-        out = np.zeros(len(kk), dtype=np.float32)
-        out[ok] = np.maximum(val, 0.0)[ok]
-        return out
+        return spur_sub_values(lines, lo_hz, df, self.rate, self.nfft, tune_hz, np.nonzero(self.keep)[0])
 
     def _spur_marks(self):
         """Frequencies (kHz) of the displayed columns that contain subtracted spur bins."""

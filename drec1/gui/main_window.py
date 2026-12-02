@@ -15,8 +15,10 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from drec1 import VERSION
+from drec1.dsp.monitor import MON_AUDIO, MON_LOG, Monitor
+from drec1.dsp.chanscan import CHAN_LIST, CHAN_LOG, ChannelScan, read_scan_list
 from drec1.dsp.morse import CW_SPAN_KHZ, CwDecoder, FmDecoder, cw_line, fm_lines
-from drec1.dsp.record import AUD_RATE, AudioRecorder, IqRecorder
+from drec1.dsp.record import AUD_RATE, IQ_POST_S, IQ_PRE_S, AudioRecorder, IqRecorder
 from drec1.dsp.spurmap import (
     SPUR_BAND_HI_HZ, SPUR_BAND_LO_HZ, SPUR_DWELL_S, SPUR_FILE, SPUR_LOG, SPUR_NFFT, SPUR_SETTLE_S, SpurSweep,
     load_map, save_map, spur_lines, sweep_centres,
@@ -156,7 +158,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.trk_file = None
         self.trk_writer = None
         self.iq = None                  # IqRecorder while Settings > Record IQ on signal is on
+        self.iq_pre_s = IQ_PRE_S        # seconds recorded before the signal starts (Settings > Record IQ timing)
+        self.iq_post_s = IQ_POST_S      # seconds recorded after the signal drops back to background
         self.aud = None                 # AudioRecorder while Settings > Record audio on signal is on
+        self.monitor = None             # Monitor while Settings > Monitor 144-148 MHz is on
+        self.mon_aud = None             # AudioRecorder the monitor records its audio with
+        self.mon_home = None            # dial frequency to return to when the monitor stops
+        self.mon_agc_prev = None        # AGC state to restore when the monitor stops
+        self._mon_txt = ""              # status text last shown for the monitor
+        self.chscan = None              # ChannelScan while Settings > Channel scan is on
+        self.chs_aud = None             # AudioRecorder the channel scan records with
+        self.chs_home = None            # dial frequency to return to when the channel scan stops
+        self.chs_agc_prev = None        # AGC state to restore when the channel scan stops
+        self._chs_txt = ""              # status text last shown for the channel scan
 
         # Decode marks are drawn into the waterfall's own pixel buffer. Each mark records the
         # sample range of its slot, so it scrolls on the same clock as the waterfall rows.
@@ -368,6 +382,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_iq_span = self.settings_menu.addAction("IQ at display span")
         self.act_iq_span.setCheckable(True)
         self.act_iq_span.toggled.connect(self._set_iq_span)
+        self.act_iq_timing = self.settings_menu.addAction("Record timing, IQ and audio (pre-roll, post-roll)...")
+        self.act_iq_timing.triggered.connect(lambda _=False: self._iq_timing_dialog())
         self.act_aud = self.settings_menu.addAction("Record audio on signal")
         self.act_aud.setCheckable(True)
         self.act_aud.toggled.connect(self._set_audio)
@@ -387,6 +403,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_spur_make.triggered.connect(lambda _=False: self._make_spur_map())
         self.act_spur_show = self.settings_menu.addAction("Show spur map...")
         self.act_spur_show.triggered.connect(lambda _=False: self._show_spur_map())
+        self.act_mon = self.settings_menu.addAction("Monitor 144-148 MHz (log signals)")
+        self.act_mon.setCheckable(True)
+        self.act_mon.toggled.connect(self._set_monitor)
+        self.act_chscan = self.settings_menu.addAction("Channel scan (scan_list.csv)")
+        self.act_chscan.setCheckable(True)
+        self.act_chscan.toggled.connect(self._set_chscan)
         self.settings_menu.addSeparator()
         self.nfft_menu = self.settings_menu.addMenu("FFT size")
         self.nfft_group = QtGui.QActionGroup(self)
@@ -679,6 +701,10 @@ class MainWindow(QtWidgets.QMainWindow):
             ctl.removeEventFilter(self)
 
     def closeEvent(self, ev):
+        if self.monitor is not None:
+            self._stop_monitor("monitor stopped: program closed")
+        if self.chscan is not None:
+            self._stop_chscan("channel scan stopped: program closed")
         self.save_settings()
         if self.iq is not None:
             self._iq_log(self.iq.close())
@@ -749,7 +775,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._set_audio_out(True)   # reopen on the new device
 
     def _on_audio_squelch(self, v):
-        thr = None if v == 0 else -80.0 + 0.6 * v       # 0 is off; 1 to 100 maps to -80 to -20 dBFS
+        thr = None if v == 0 else -110.0 + 0.6 * v      # 0 is off; 1 to 100 maps to -110 to -50 dBFS
         self.audio_sq.setToolTip("Squelch: off" if thr is None else f"Squelch: audio opens above {thr:.0f} dBFS")
         if self.speaker is not None:
             self.speaker.squelch_db = thr
@@ -787,6 +813,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "audio_squelch": self.audio_sq.value(),
             "tune_place": self.tune_place,
             "iq_span": self.act_iq_span.isChecked(),
+            "iq_pre_s": self.iq_pre_s,
+            "iq_post_s": self.iq_post_s,
             "fft_size": self.an.nfft,
         }
 
@@ -846,6 +874,11 @@ class MainWindow(QtWidgets.QMainWindow):
         ispan = get("iq_span", (bool,))
         if ispan is not None:
             self.act_iq_span.setChecked(bool(ispan))
+        ipre, ipost = get("iq_pre_s", (int, float)), get("iq_post_s", (int, float))
+        if ipre is not None:
+            self.iq_pre_s = max(0.0, min(30.0, float(ipre)))
+        if ipost is not None:
+            self.iq_post_s = max(0.0, min(600.0, float(ipost)))
         # Entering CW, FM or WWV sets its own narrow window, so the saved window is put back last
         center, span = get("center_mhz", (int, float)), get("span_khz", (int, float))
         if center is not None and span is not None and span > 0:
@@ -1071,6 +1104,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _tune_window(self, dial_mhz, lo_khz, hi_khz):
         """Retune to dial_mhz and show lo_khz-hi_khz (absolute kHz). Returns False if the radio refuses."""
+        if self._scanning():
+            self.msg.setText("A scan is running: turn it off in Settings to tune by hand")
+            return False
         tune = round(dial_mhz * 1e6)
         if not self.radio.set_freq(tune):
             self.msg.setText("Tuning failed")
@@ -1493,10 +1529,40 @@ class MainWindow(QtWidgets.QMainWindow):
         self._place_titles()
 
     # ---- IQ recording: armed from Settings; watches the displayed span, wherever the receiver is tuned
+    def _new_iq(self):
+        return IqRecorder(self.ring, self.rate, os.getcwd(), threaded=True,
+                          pre_s=self.iq_pre_s, post_s=self.iq_post_s)
+
+    def _new_aud(self):
+        return AudioRecorder(self.ring, self.rate, os.getcwd(), pre_s=self.iq_pre_s, post_s=self.iq_post_s)
+
+    def _iq_timing_dialog(self):
+        """Settings > Record IQ timing: pre-roll before the signal starts, and how long recording continues after it drops."""
+        pre, ok = QtWidgets.QInputDialog.getDouble(
+            self, "Record timing", "Pre-roll: seconds recorded before the signal starts",
+            self.iq_pre_s, 0.0, 30.0, 2)
+        if not ok:
+            return
+        post, ok = QtWidgets.QInputDialog.getDouble(
+            self, "Record timing", "Post-roll: seconds recorded after the signal drops to background",
+            self.iq_post_s, 0.0, 600.0, 2)
+        if not ok:
+            return
+        self.iq_pre_s, self.iq_post_s = pre, post
+        if self.iq is not None and not self.iq.manual:      # an armed recorder takes the new timing now
+            self._iq_log(self.iq.close())
+            self.iq = self._new_iq()
+            self._iq_window()
+        if self.aud is not None and not self.aud.manual:    # the audio recorder takes the new timing now
+            self._iq_log(self.aud.close())
+            self.aud = self._new_aud()
+            self._iq_window()
+        self.msg.setText(f"Record timing: {pre:.2f} s pre-roll, {post:.2f} s post-roll"
+                         + ("  (Rec IQ keeps its current timing until it stops)" if self.iq is not None and self.iq.manual else ""))
     def _set_iq(self, on):
         if on:
             if self.iq is None:                  # an open Rec IQ recording is kept
-                self.iq = IqRecorder(self.ring, self.rate, os.getcwd(), threaded=True)
+                self.iq = self._new_iq()
                 self._iq_window()
             self.msg.setText("IQ recorder armed: waiting for a signal above the background")
         elif self.iq is not None and self.iq.manual:
@@ -1514,7 +1580,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ratio = self.rate / AUD_RATE
         if abs(ratio - round(ratio)) > 1e-9:
             return f"audio recording needs a receiver rate that is a multiple of {AUD_RATE // 1000} kHz"
-        self.aud = AudioRecorder(self.ring, self.rate, os.getcwd())
+        self.aud = self._new_aud()
         self._iq_window()
         return None
 
@@ -1580,7 +1646,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """Rec IQ button: record IQ now, until clicked again. Shares the IQ recorder with Settings > Record IQ on signal."""
         if on:
             if self.iq is None:
-                self.iq = IqRecorder(self.ring, self.rate, os.getcwd(), threaded=True)
+                self.iq = self._new_iq()
                 self._iq_window()
             self._iq_log(self.iq.set_manual(True))
             self.msg.setText("recording IQ until Rec IQ is clicked again")
@@ -1763,6 +1829,9 @@ class MainWindow(QtWidgets.QMainWindow):
         return bool(self.radio.can_tune(hz) and self.radio.set_freq(hz))
 
     def _make_spur_map(self):
+        if self._scanning():
+            self.msg.setText("Turn off the monitor or channel scan before making a spur map")
+            return
         if self.spur_sweep is not None:            # the same command cancels a sweep in progress
             self.spur_sweep.cancel()
             self._finish_spur()
@@ -1798,6 +1867,212 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spur_win = SpurMapWindow(self.spur_lines, self.spur_meta, os.path.join(os.getcwd(), SPUR_LOG))
         self.spur_win.show()
         self.spur_win.raise_()
+
+    # ---- monitor: scan 144-148 MHz window by window, log signals that stay above the background, record their audio
+    def _set_mon_checked(self, on):
+        self.act_mon.blockSignals(True)
+        self.act_mon.setChecked(on)
+        self.act_mon.blockSignals(False)
+
+    def _monitor_refusal(self):
+        if self.spur_lines is None or self.spur_meta is None:
+            return "Scanning needs a spur map: use Make spur map first"
+        if abs(float(self.spur_meta.get("rate_hz", 0)) - self.rate) > 0.5:
+            return "Scanning needs a spur map made at this sample rate: make a new one"
+        if self.spur_sweep is not None:
+            return "Wait for the spur map sweep to finish"
+        if self.mode is not None or self.track_on or self.cw_on or self.wwv_on or self.fsk is not None:
+            return "Scanning needs decoding off: turn off the decode mode first"
+        ratio = self.rate / AUD_RATE
+        if abs(ratio - round(ratio)) > 1e-9:
+            return f"Scanning needs a receiver rate that is a multiple of {AUD_RATE // 1000} kHz"
+        return None
+
+    def _set_monitor(self, on):
+        """Settings > Monitor 144-148 MHz."""
+        if not on:
+            if self.monitor is not None:
+                self._stop_monitor("monitor stopped")
+            return
+        if self.monitor is not None:
+            return
+        if self.chscan is not None:
+            self._set_mon_checked(False)
+            self.msg.setText("Turn off the channel scan before starting the monitor")
+            return
+        err = self._monitor_refusal()
+        if err:
+            self._set_mon_checked(False)
+            self.msg.setText(err)
+            return
+        self.mon_home = self.tune_hz
+        self.mon_aud = AudioRecorder(self.ring, self.rate, os.getcwd()) if MON_AUDIO else None
+        self.mon_agc_prev = None
+        if self.agc_available:          # the threshold is relative to each window's median: the gain must not change in it
+            self.mon_agc_prev = self.radio.agc_on
+            self.radio.set_agc(False)
+            self._set_agc_checked(False)
+            self.act_agc.setEnabled(False)
+        self.monitor = Monitor(self.ring, self.rate, self._monitor_tune, self.spur_lines,
+                               self.spur_meta["lo_hz"], self.spur_meta["df_hz"],
+                               self.mon_aud, self._monitor_log)
+        self.monitor.start()
+        if self.monitor.state == "idle":    # the first window could not be tuned
+            self._stop_monitor("monitor stopped: tuning failed")
+            return
+        self._mon_txt = ""
+        self.msg.setText("Monitor on: scanning 144-148 MHz")
+
+    def _stop_monitor(self, reason, restore=True):
+        mon, self.monitor = self.monitor, None
+        running = mon is not None and mon.state != "idle"
+        if mon is not None:
+            mon.stop(reason)
+        if self.mon_aud is not None:
+            if not running:             # Monitor.stop closes the recorder only when it was running
+                self._iq_log(self.mon_aud.close())
+            self.mon_aud = None
+        if restore:
+            if self.mon_agc_prev is not None:
+                self.radio.set_agc(self.mon_agc_prev)
+            self.mon_agc_prev = None
+            if self.agc_available:
+                self._set_agc_checked(bool(self.radio.agc_on))
+                self.act_agc.setEnabled(True)
+            if self.mon_home is not None and self.mon_home != self.tune_hz:
+                if not self._monitor_tune(self.mon_home):
+                    self.msg.setText("Tuning back to the chosen frequency failed")
+        self.mon_home = None
+        self._set_mon_checked(False)
+
+    def _monitor_tune(self, hz):
+        """Retune for the monitor. The display follows; the window placement and the recorders stay as they are."""
+        if not self._spur_tune(hz):
+            return False
+        self.tune_hz = hz
+        self.levels = self.fixed_levels     # a new window: re-learn the colour range from its first rows
+        self.cfg_version += 1
+        self._configure(settle=True)
+        self._refresh()
+        return True
+
+    def _monitor_log(self, lines):
+        if not lines:
+            return
+        try:
+            with open(os.path.join(os.getcwd(), MON_LOG), "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError as e:
+            self.msg.setText(f"Monitor log not written: {e}")
+        for line in lines:
+            self.decode_pane.append(line, False)
+        self.msg.setText(lines[-1])
+
+    def _monitor_status(self):
+        text = self.monitor.describe()
+        if text != self._mon_txt:
+            self._mon_txt = text
+            self.msg.setText(text)
+
+    # ---- channel scan: tune to each frequency in scan_list.csv in turn, record up to 4 s of any FM signal found
+    def _set_chs_checked(self, on):
+        self.act_chscan.blockSignals(True)
+        self.act_chscan.setChecked(on)
+        self.act_chscan.blockSignals(False)
+
+    def _scanning(self):
+        return self.monitor is not None or self.chscan is not None
+
+    def _set_chscan(self, on):
+        """Settings > Channel scan (scan_list.csv)."""
+        if not on:
+            if self.chscan is not None:
+                self._stop_chscan("channel scan stopped")
+            return
+        if self.chscan is not None:
+            return
+        if self.monitor is not None:
+            self._set_chs_checked(False)
+            self.msg.setText("Turn off the monitor before starting the channel scan")
+            return
+        err = self._monitor_refusal()
+        if err:
+            self._set_chs_checked(False)
+            self.msg.setText(err)
+            return
+        try:
+            freqs, notes = read_scan_list(os.path.join(os.getcwd(), CHAN_LIST))
+        except (OSError, ValueError) as e:
+            self._set_chs_checked(False)
+            self.msg.setText(f"Channel scan: cannot read {CHAN_LIST}: {e}")
+            return
+        chans = []
+        for hz in freqs:
+            if hz in chans:
+                notes.append(f"{hz / 1e6:.4f} MHz is listed twice, kept once")
+            elif not self.radio.can_tune(hz):
+                notes.append(f"{hz / 1e6:.4f} MHz is outside the receiver's range, skipped")
+            else:
+                chans.append(hz)
+        self._chs_log(notes)
+        if not chans:
+            self._set_chs_checked(False)
+            self.msg.setText(f"Channel scan: no usable frequencies in {CHAN_LIST}")
+            return
+        self.chs_home = self.tune_hz
+        self.chs_aud = AudioRecorder(self.ring, self.rate, os.getcwd())
+        self.chs_agc_prev = None
+        if self.agc_available:          # a detection is relative to each channel's median: the gain must not change
+            self.chs_agc_prev = self.radio.agc_on
+            self.radio.set_agc(False)
+            self._set_agc_checked(False)
+            self.act_agc.setEnabled(False)
+        self.chscan = ChannelScan(self.ring, self.rate, self._monitor_tune, self.spur_lines,
+                                  self.spur_meta["lo_hz"], self.spur_meta["df_hz"],
+                                  self.chs_aud, self._chs_log, chans)
+        self.chscan.start()
+        if self.chscan.state == "idle":     # the first channel could not be tuned
+            self._stop_chscan("channel scan stopped: tuning failed")
+            return
+        self._chs_txt = ""
+        self.msg.setText(f"Channel scan on: {len(chans)} channels from {CHAN_LIST}")
+
+    def _stop_chscan(self, reason):
+        sc, self.chscan = self.chscan, None
+        if sc is not None:
+            sc.stop(reason)
+        if self.chs_aud is not None:
+            self._iq_log(self.chs_aud.close())
+            self.chs_aud = None
+        if self.chs_agc_prev is not None:
+            self.radio.set_agc(self.chs_agc_prev)
+        self.chs_agc_prev = None
+        if self.agc_available:
+            self._set_agc_checked(bool(self.radio.agc_on))
+            self.act_agc.setEnabled(True)
+        if self.chs_home is not None and self.chs_home != self.tune_hz:
+            if not self._monitor_tune(self.chs_home):
+                self.msg.setText("Tuning back to the chosen frequency failed")
+        self.chs_home = None
+        self._set_chs_checked(False)
+
+    def _chs_log(self, lines):
+        if not lines:
+            return
+        try:
+            with open(os.path.join(os.getcwd(), CHAN_LOG), "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except OSError as e:
+            self.msg.setText(f"Channel scan log not written: {e}")
+        for line in lines:
+            self.decode_pane.append(line, False)
+        self.msg.setText(lines[-1])
+
+    def _chs_status(self):
+        text = self.chscan.describe()
+        if text != self._chs_txt:
+            self._chs_txt = text
+            self.msg.setText(text)
 
     def _spur_tick(self):
         sw = self.spur_sweep
@@ -1872,6 +2147,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---- control callbacks
     def retune(self, delta_hz):
+        if self._scanning():
+            self.msg.setText("A scan is running: turn it off in Settings to tune by hand")
+            return
         new = self.tune_hz + delta_hz
         if not self.radio.can_tune(new):
             self.msg.setText(f"Out of tuning range ({self.radio.range_label})")
@@ -2395,6 +2673,21 @@ class MainWindow(QtWidgets.QMainWindow):
             rows_db, spec_db = None, None
         else:
             rows_db, spec_db = self.an.process()
+        if self.monitor is not None:
+            if self.mode is not None or self.track_on or self.cw_on or self.wwv_on or self.fsk is not None:
+                self._stop_monitor("monitor stopped: a decode mode was turned on")
+            else:
+                self.monitor.process()
+                self._monitor_status()
+        if self.chscan is not None:
+            if self.mode is not None or self.track_on or self.cw_on or self.wwv_on or self.fsk is not None:
+                self._stop_chscan("channel scan stopped: a decode mode was turned on")
+            else:
+                self.chscan.process()
+                if self.chscan.state == "idle":
+                    self._stop_chscan("channel scan finished")
+                else:
+                    self._chs_status()
         if rows_db is not None:
             self.newest_wall = time.time() - self.an.nfft / (2.0 * self.rate)
             self._update_wf_clock()

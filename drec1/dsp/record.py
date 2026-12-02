@@ -58,7 +58,7 @@ class IqRecorder:
     after the statistic falls back within IQ_OFF_DB of the background, or at IQ_MAX_S.
     Output: WAV (left = I, right = Q, receiver sample rate) and a JSON sidecar."""
 
-    def __init__(self, ring, rate, outdir, threaded=False):
+    def __init__(self, ring, rate, outdir, threaded=False, pre_s=IQ_PRE_S, post_s=IQ_POST_S):
         self._lock = threading.RLock()      # held by every call that touches the recording state
         self._log = []                      # log lines from the worker thread, taken by take_log()
         self._progress = 0                  # receiver frames handled by the last block
@@ -67,12 +67,14 @@ class IqRecorder:
         self.ring = ring
         self.rate = rate
         self.outdir = outdir
+        self.pre_s = float(pre_s)           # seconds written before the signal starts
+        self.post_s = float(post_s)         # seconds written after the signal drops back to background
         self.nfft = IQ_NFFT
         self.hop = IQ_NFFT // 2
         self.win = np.hanning(self.nfft).astype(np.float32)
         self.freqs = np.fft.fftshift(np.fft.fftfreq(self.nfft, 1.0 / rate))
         self.alpha = min(1.0, (self.hop / rate) / IQ_AVG_S)
-        self.pre_n = int(IQ_PRE_S * rate)
+        self.pre_n = int(self.pre_s * rate)
         self.pre_size = self.pre_n + int(3.0 * rate) + self.nfft
         self.mask = None
         self.tune_hz = 0
@@ -165,7 +167,7 @@ class IqRecorder:
         self.on_run = 0
         self.stop_abs = None
         self.rearm = False
-        self.o_buf = RingBuffer((int((IQ_PRE_S + 3.0) * self.out_rate) + int(200 * self.hop / self.step) + 2)
+        self.o_buf = RingBuffer((int((self.pre_s + 3.0) * self.out_rate) + int(200 * self.hop / self.step) + 2)
                                 if self.span_on else 1)     # span mode: resampled stream, pre-roll included
         pad = self.r_half if self.span_on else 0            # the kernel reads zeros before the first sample
         self.rs_in = np.zeros(pad, dtype=np.complex128)     # span mode: mixed receiver samples still needed
@@ -303,7 +305,7 @@ class IqRecorder:
     def _open_span(self, onset, now, out, manual):
         """Start a recording at the output rate. The pre-roll comes from the resampled stream."""
         j_on = int(math.floor((onset - self.base) / self.step))
-        j_pre = 0 if manual else int(IQ_PRE_S * self.out_rate)
+        j_pre = 0 if manual else int(self.pre_s * self.out_rate)
         oldest = max(0, self.o_buf.total - self.o_buf.size)
         start = max(j_on - j_pre, oldest, 0)
         t_start = self._wall(int(self.base + start * self.step), now)
@@ -373,7 +375,7 @@ class IqRecorder:
         if self.rec is not None:
             if excess < IQ_OFF_DB:
                 if self.stop_abs is None:
-                    self.stop_abs = fc + int(IQ_POST_S * self.rate)
+                    self.stop_abs = fc + int(self.post_s * self.rate)
             else:
                 self.stop_abs = None
             return
@@ -484,7 +486,7 @@ class IqRecorder:
             "samples_lost": rec["lost"],
             "ended_by": reason,
             "trigger": {"on_db": IQ_ON_DB, "off_db": IQ_OFF_DB, "on_min_s": IQ_ON_MIN_S,
-                        "pre_roll_s": IQ_PRE_S, "post_s": IQ_POST_S, "max_s": IQ_MAX_S},
+                        "pre_roll_s": self.pre_s, "post_s": self.post_s, "max_s": IQ_MAX_S},
         }
         try:
             with open(rec["base"] + "_info.json", "w") as f:
@@ -523,13 +525,13 @@ class AudioRecorder(IqRecorder):
     decimated to AUD_RATE, and the FM discriminator and a 20 Hz high-pass give the audio. Only the audio is
     written, as a mono 16-bit WAV, with no de-emphasis."""
 
-    def __init__(self, ring, rate, outdir, listen=False, audio_s=None):
+    def __init__(self, ring, rate, outdir, listen=False, audio_s=None, pre_s=IQ_PRE_S, post_s=IQ_POST_S):
         self.dec = int(round(rate / AUD_RATE))
         self.lpf = ssig.firwin(AUD_TAPS, AUD_HALF_HZ, fs=rate)
         self.manual = False              # Rec button: record continuously, ignoring the signal trigger
         self.listen = listen             # demodulate only: no file is written (FSK16 mode)
         self.audio_s = audio_s           # audio kept in the pre-roll buffer, seconds (default: pre-roll plus 3 s)
-        super().__init__(ring, rate, outdir)
+        super().__init__(ring, rate, outdir, pre_s=pre_s, post_s=post_s)
 
     def restart(self, reason):
         lines = super().restart(reason)
@@ -540,7 +542,7 @@ class AudioRecorder(IqRecorder):
         self.nco_ph = 0.0
         self.peak_hz = None                                      # carrier estimate, set while the carrier is on
         self.last = None                                         # previous decimated sample, for the discriminator
-        keep_s = self.audio_s if self.audio_s is not None else IQ_PRE_S + 3.0
+        keep_s = self.audio_s if self.audio_s is not None else self.pre_s + 3.0
         self.a_pre = RingBuffer(int(keep_s * AUD_RATE) + 1)      # audio pre-roll, samples
         return lines
 
@@ -610,7 +612,7 @@ class AudioRecorder(IqRecorder):
         if self.listen:
             return
         j_on = self._a_index(onset)
-        j_pre = 0 if manual else int(IQ_PRE_S * AUD_RATE)
+        j_pre = 0 if manual else int(self.pre_s * AUD_RATE)
         oldest = max(0, self.a_pre.total - self.a_pre.size)
         start = max(j_on - j_pre, oldest)
         t_start = self._wall(self.base + start * self.dec, now)
@@ -698,7 +700,7 @@ class AudioRecorder(IqRecorder):
             "samples_lost": rec["lost"],
             "ended_by": reason,
             "trigger": {"on_db": IQ_ON_DB, "off_db": IQ_OFF_DB, "on_min_s": IQ_ON_MIN_S,
-                        "pre_roll_s": IQ_PRE_S, "post_s": IQ_POST_S, "max_s": IQ_MAX_S},
+                        "pre_roll_s": self.pre_s, "post_s": self.post_s, "max_s": IQ_MAX_S},
         }
         try:
             with open(rec["base"] + "_info.json", "w") as f:

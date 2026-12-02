@@ -41,6 +41,7 @@ class Speaker:
         self.mode = mode
         self.volume = 1.0
         self.squelch_db = None                      # None: squelch off; else audio opens above this level (dBFS)
+        self.channel_db = -200.0                    # the squelch's measure: power in the whole channel, last block (dBFS)
         self.agc = True                             # USB only: level the audio, since its raw level is tiny
         self._lock = threading.Lock()
         self.out = deque()                          # float32 blocks waiting for the output callback
@@ -159,12 +160,12 @@ class Speaker:
     def _gate(self, y, audio):
         """Squelch: audio fades out after the level has stayed below the threshold for SQUELCH_HANG_S."""
         n = len(audio)
+        self.channel_db = 10.0 * np.log10(float(np.mean(np.abs(y) ** 2)) + 1e-20)
         if self.squelch_db is None:
             self._hang = 0
             target = 1.0
         else:
-            level = 10.0 * np.log10(float(np.mean(np.abs(y) ** 2)) + 1e-20)
-            if level >= self.squelch_db:
+            if self.channel_db >= self.squelch_db:
                 self._hang = int(SQUELCH_HANG_S * AUD_RATE)
             else:
                 self._hang = max(0, self._hang - n)
@@ -191,7 +192,8 @@ class Speaker:
         lsb = (f <= -USB_LOW_HZ) & (f >= -(USB_LOW_HZ + 3000.0))
         p_usb = float(np.sum(P[usb])) / norm
         p_lsb = float(np.sum(P[lsb])) / norm
-        return (f"above dial {10 * np.log10(p_usb + 1e-20):.0f} dBFS   "
+        return (f"squelch measure {self.channel_db:.0f} dBFS   "
+                f"above dial {10 * np.log10(p_usb + 1e-20):.0f} dBFS   "
                 f"below dial {10 * np.log10(p_lsb + 1e-20):.0f} dBFS   "
                 f"AGC {20 * np.log10(self._agc_gain):+.0f} dB")
 
