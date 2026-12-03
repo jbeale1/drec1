@@ -361,6 +361,13 @@ class MainWindow(QtWidgets.QMainWindow):
         if has_iqc:
             self.act_iqc.setChecked(self.radio.iq_correct)
             self.act_iqc.toggled.connect(self._set_iq_correct)
+        self.act_dsq = self.settings_menu.addAction("Direct sampling uses the Q input (off: I input)")
+        self.act_dsq.setCheckable(True)
+        has_dsq = getattr(self.radio, "has_direct_input", False)     # RTL-SDR only
+        self.act_dsq.setEnabled(has_dsq)
+        if has_dsq:
+            self.act_dsq.setChecked(self.radio.direct_input == 2)
+            self.act_dsq.toggled.connect(self._set_direct_q)
         self.place_group = QtGui.QActionGroup(self)           # exclusive: one placement at a time
         self.place_actions = {}
         for key, label in (("free", "Tuned frequency: free"),
@@ -813,6 +820,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "audio_squelch": self.audio_sq.value(),
             "tune_place": self.tune_place,
             "iq_span": self.act_iq_span.isChecked(),
+            "direct_q": self.act_dsq.isChecked() if self.act_dsq.isEnabled() else None,
             "iq_pre_s": self.iq_pre_s,
             "iq_post_s": self.iq_post_s,
             "fft_size": self.an.nfft,
@@ -874,6 +882,9 @@ class MainWindow(QtWidgets.QMainWindow):
         ispan = get("iq_span", (bool,))
         if ispan is not None:
             self.act_iq_span.setChecked(bool(ispan))
+        dq = get("direct_q", (bool,))
+        if dq is not None and self.act_dsq.isEnabled():
+            self.act_dsq.setChecked(dq)
         ipre, ipost = get("iq_pre_s", (int, float)), get("iq_post_s", (int, float))
         if ipre is not None:
             self.iq_pre_s = max(0.0, min(30.0, float(ipre)))
@@ -1496,6 +1507,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def _clear_stats(self):
         """Clear button on the FT8 stats window: start the per-callsign totals again."""
         self.stats = {}
+
+    def _set_direct_q(self, on):
+        if not self.radio.set_direct_input(on):
+            self.msg.setText("Direct sampling input could not be changed")
+            return
+        self.msg.setText(f"Direct sampling input: {'Q' if on else 'I'}")
 
     def _set_iq_correct(self, on):
         self.radio.set_iq_correct(on)

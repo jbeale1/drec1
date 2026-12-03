@@ -171,8 +171,8 @@ class RtlSdr(SdrDevice):
         ap.add_argument("--gain", default="auto",
                         help="tuner gain in dB from the tuner's list, or auto (default auto)")
         ap.add_argument("--ppm", type=int, default=0, help="frequency correction in ppm (default 0)")
-        ap.add_argument("--direct", choices=["i", "q"], default="i",
-                        help="ADC input used below the tuner's range (default i)")
+        ap.add_argument("--direct", choices=["i", "q"], default="q",
+                        help="ADC input used below the tuner's range (default q; the GUI can change it)")
         ap.add_argument("--offset", choices=["on", "off"], default="on",
                         help="offset tuning, in tuner mode (default on)")
         ap.add_argument("--iq-correct", choices=["auto", "on", "off"], default="auto",
@@ -210,11 +210,23 @@ class RtlSdr(SdrDevice):
         buf = (ctypes.c_int * max(n, 1))()
         n = self.lib.rtlsdr_get_tuner_gains(self.dev, buf)
         self.gains = [buf[i] for i in range(n)]          # tenths of a dB
-        self.direct_input = 1                             # 1 = I input, 2 = Q input
+        self.direct_input = 2                             # 2 = Q input (default), 1 = I input
         self.offset = True
         self.mode = 0                                     # 0 = tuner, 1 or 2 = direct sampling
         self.iq = IqCorrector()
         self.iq.enabled = kind == 1                       # auto: on for the E4000, whose I/Q is unbalanced
+
+    has_direct_input = True
+
+    def set_direct_input(self, q):
+        """Choose the Q input (True) or the I input (False). Applied at once if direct sampling is in use."""
+        new = 2 if q else 1
+        if new == self.direct_input:
+            return True
+        self.direct_input = new
+        if self.mode != 0:
+            return self._set_mode(new)
+        return True
 
     def sample_rates(self):
         return list(RTL_RATES)

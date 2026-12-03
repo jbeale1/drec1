@@ -73,6 +73,12 @@ class SdrDevice:
     def stop(self):
         raise NotImplementedError
 
+    has_direct_input = False            # True if the receiver can choose the I or Q input for direct sampling
+
+    def set_direct_input(self, q):
+        """Choose the Q input (True) or the I input (False) for direct sampling. False if not supported."""
+        return False
+
     def set_freq(self, hz):
         raise NotImplementedError
 

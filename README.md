@@ -8,7 +8,10 @@ Here is the program showing a 4 second FM-modulated FSK signal being received.
 # drec1: file guide
 
 drec1 is a live spectrum, waterfall and decoding program for SDR receivers (Airspy HF+ and RTL-SDR).
-Start it from the folder that holds the `drec1` package with `python drec1.py`.
+It works on Linux and Windows. On Windows you will also need `airspyhf.dll` to use the Airspy HF+ SDR device, 
+or `librtlsdr.dll` if you use a RTL-SDR device. You may also need `libusb-1.0.dll` and `pthreadVC2.dll` depending
+on your Windows configuration.
+Start the program from the folder that holds the `drec1` package with `python drec1.py`.
 
 ## Top level
 
