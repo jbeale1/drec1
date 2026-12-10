@@ -77,22 +77,37 @@ class AudioOffsetAxis(pg.AxisItem):
     def __init__(self):
         super().__init__("top")
         self.tune_hz = 0.0
+        self._step = 1.0                                # Hz between ticks, set by tickValues
         self.enableAutoSIPrefix(False)
 
     def tickValues(self, minVal, maxVal, size):
-        """Always include the tuned frequency (0 Hz offset). Auto ticks that crowd it are dropped."""
-        levels = super().tickValues(minVal, maxVal, size)
-        zero = self.tune_hz / 1e3                   # kHz, like the values
-        if not levels or not (minVal <= zero <= maxVal):
-            return levels
-        out = []
-        for spacing, vals in levels:
-            keep = [v for v in vals if abs(v - zero) >= 0.35 * spacing]
-            out.append((spacing, sorted(keep + [zero])))
-        return out
+        """Ticks on round offsets from the tuned frequency (0, 50, 100 Hz ...), not on round absolute
+        frequencies. The step is 1, 2 or 5 times a power of ten, as many as the axis width has room for."""
+        lo = minVal * 1e3 - self.tune_hz                # offsets in Hz; values are in kHz
+        hi = maxVal * 1e3 - self.tune_hz
+        if not hi > lo:
+            return []
+        widest = max(len(f"{lo:.0f}"), len(f"{hi:.0f}"))
+        room = max(2.0, size / (widest * 8.0 + 30.0))  # labels that fit side by side
+        raw = (hi - lo) / room
+        mag = 10.0 ** math.floor(math.log10(raw))
+        step = next((m * mag for m in (1.0, 2.0, 5.0, 10.0) if m * mag >= raw), 10.0 * mag)
+        self._step = step
+        k0 = math.ceil(lo / step)
+        k1 = math.floor(hi / step)
+        vals = [(self.tune_hz + k * step) / 1e3 for k in range(k0, k1 + 1)]
+        return [(step / 1e3, vals)]
 
     def tickStrings(self, values, scale, spacing):
-        return [f"{round(v * 1e3 - self.tune_hz):d}" for v in values]     # values are in kHz
+        step = getattr(self, "_step", 1.0)
+        dec = 0 if step >= 1.0 else min(3, -math.floor(math.log10(step)))
+        out = []
+        for v in values:                                # values are in kHz
+            off = v * 1e3 - self.tune_hz
+            if abs(off) < step * 1e-6:
+                off = 0.0                               # no "-0"
+            out.append(f"{off:.{dec}f}")
+        return out
 
 
 def utc_tick_values(ref, lo, hi):

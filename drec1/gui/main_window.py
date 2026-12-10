@@ -24,6 +24,7 @@ from drec1.dsp.spurmap import (
     load_map, save_map, spur_lines, sweep_centres,
 )
 from drec1.dsp.speaker import AUD_RATE as SPK_RATE, Speaker
+from drec1.dsp.drift import DRIFT_CSV_FIELDS, DRIFT_MARGIN_DB, DriftTracker, carrier_snr_db, dominant_peak
 from drec1.dsp.track import TRACK_CSV_FIELDS, TrackDetector, track_csv_row, track_line
 from drec1.dsp.txtest import tx_line, tx_noise_line
 from drec1.dsp.wwv import (
@@ -39,6 +40,7 @@ from drec1.fsk16.monitor import FSK_SPAN_KHZ, FskMonitor, fsk_line
 from drec1.ft8.decode import FT8_AUDIO_MAX_SPAN, MODES, run_decode
 from drec1.ft8.messages import MY_GRID, grid_distance_miles, report_to
 from drec1.gui.decodes import DecodeBridge, DecodePopout, DecodeWindow
+from drec1.gui.drift_window import DriftWindow
 from drec1.gui.fm_plot import FmLevelPlot
 from drec1.gui.spur_window import SpurMapWindow
 from drec1.gui.stats import StatsWindow
@@ -61,6 +63,10 @@ RATE_WINDOW_S = 15 * 60         # decode-rate window: most recent 15 minutes
 
 RATE_MIN_SPAN_S = 60.0          # below this much elapsed time the rate is shown as "--"
 
+DRIFT_CSV_STEP_S = 30            # Drift CSV, one row per 30 s: rows at :00 and :30 of the clock
+DRIFT_CSV_TOL_S = 1.5           # and only from a measurement this close to the mark
+DRIFT_LINE_S = 60.0             # Drift log: carrier power and SNR are averaged over this long
+FOLLOW_EDGE = 0.9               # Drift > Follow retunes the radio when the window reaches this fraction of +-rate/2
 SPEC_SNAP_PX = 10               # hover readout snaps to the highest blue-trace point this close
 
 COUNT_STRIP_W = 34              # width of the decode-count strip beside the waterfall, px
@@ -120,6 +126,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.low_if = low_if
         self.tune_hz = tune_hz          # hardware tuning frequency, Hz
         self.disp_off = disp_off        # display centre relative to tuning, Hz
+        self.dial_off = 0.0             # dial relative to the hardware tuning, Hz: moved by Drift > Follow
         self.tune_place = "free"        # "free", "centre" (display centre on the tuning) or "left" (tuning at the left edge)
         self.span_hz = span_hz          # display width, Hz
         self.jt9_path = jt9_path
@@ -132,7 +139,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.clock_sec = -1             # whole second last shown in the UTC clock
         self.clock_min = -1             # UTC minute last shown on the waterfall
         self.noise_blk = 0
-        self.blue_mode = "avg"          # blue trace: "avg" (15 s average) or "peak" (peak hold)
+        self.blue_mode = "avg"          # blue trace: "avg" (15 s average), "peak", "txskip" or "off" (hidden)
         self.spec_y = None              # raw-mode spectrum y range currently set, (lo, hi) dB
         self.decoding = False
         self.decode_times = deque()     # slot start times of decodes in the rate window
@@ -152,6 +159,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.onset_log_on = False       # write the onset CSV (debugging); set from the WWV window
         self.wwv_mhz = WWV_DEFAULT_MHZ  # WWV frequency last chosen from the menu
         self.track_on = False           # Track mode: one line per transmission, logged to CSV
+        self.drift = None               # DriftTracker while in Drift mode
+        self.drift_win = None           # DriftWindow, made on first use
+        self.drift_file = None          # CSV of this Drift session, one row per measurement
+        self.drift_writer = None
+        self.drift_min = None           # UTC minute of the last Drift line in the decodes pane
+        self.drift_shown = 0.0          # time of the last readout update
+        self.drift_lvl = deque()        # (epoch, carrier power, SNR) per measurement, linear, for the minute lines
+        self.drift_mark = None          # next 30 s wall-clock mark for the CSV, epoch
+        self.drift_prev_row = None      # (epoch, row) of the last measurement before that mark
         self.trk = None                 # TrackDetector while track_on
         self.trk_n = 0                  # transmissions logged in this Track session
         self.trk_path = None            # CSV file of this Track session
@@ -264,11 +280,16 @@ class MainWindow(QtWidgets.QMainWindow):
         # mode menu: FT8, FT4, CW, FM, FSK16, Track, a WWV submenu (frequencies, timing window, capture), Off
         self.mode_menu = QtWidgets.QMenu(self)
         self.mode_actions = {}
-        for name in ("FT8", "FT4", "CW", "FM", "FSK16", "Track"):
+        for name in ("FT8", "FT4", "CW", "FM", "FSK16", "Track", "Drift"):
             a = self.mode_menu.addAction(name)
             a.setCheckable(True)
             a.triggered.connect(lambda _=False, n=name: self._on_mode_action(n))
             self.mode_actions[name] = a
+        self.follow_on = True           # Drift > Follow: keep the carrier in the centre column
+        self.act_follow = self.mode_menu.addAction("    Drift: follow carrier")
+        self.act_follow.setCheckable(True)
+        self.act_follow.setChecked(True)
+        self.act_follow.toggled.connect(self._set_follow)
         if not decode_ok:
             for name in ("FT8", "FT4"):                 # both need jt9
                 self.mode_actions[name].setEnabled(False)
@@ -296,6 +317,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.mode = start
             self.decode_t0 = time.time()
         self.stats_mode = self.mode
+        self.stats_secs = 0.0           # seconds spent in stats_mode before the current run
+        self.stats_run_t0 = time.time() if self.mode is not None else None   # start of the current run, or None
         self.band_box = QtWidgets.QComboBox()
         self.band_box.addItem("Band...", None)
         for name, ft8_mhz, ft4_mhz in BANDS:
@@ -317,6 +340,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.blue_box.addItem("15 s average", "avg")
         self.blue_box.addItem("Peak hold", "peak")
         self.blue_box.addItem("Tx Test", "txskip")
+        self.blue_box.addItem("Off", "off")
         self.blue_box.currentIndexChanged.connect(self._on_blue_mode)
         controls.addWidget(self.blue_box)
         self.btn_peak_reset = QtWidgets.QPushButton("Reset peak")
@@ -403,9 +427,18 @@ class MainWindow(QtWidgets.QMainWindow):
             self.act_agc.setChecked(bool(self.radio.agc_on))
             self.act_agc.toggled.connect(self._set_agc)
         self.settings_menu.addSeparator()
-        self.act_spur_sub = self.settings_menu.addAction("Subtract spur map")
+        self.act_spur_sub = self.settings_menu.addAction(f"Subtract spur map (sets FFT {SPUR_NFFT})")
         self.act_spur_sub.setCheckable(True)
+        self.act_spur_sub.setToolTip(f"The spur map only matches FFT size {SPUR_NFFT}: while it is subtracted "
+                                     f"the display uses that size. Choosing another FFT size turns subtraction off.")
+        self.settings_menu.setToolTipsVisible(True)
         self.act_spur_sub.toggled.connect(self._set_spur_sub)
+        self.drift_csv_30 = False       # Drift CSV: one row per 30 s wall-clock mark instead of every second
+        self.act_drift_csv30 = self.settings_menu.addAction("Drift CSV: one row per 30 s")
+        self.act_drift_csv30.setCheckable(True)
+        self.act_drift_csv30.setToolTip("Write the drift_*.csv row from the measurement nearest each :00 and :30 "
+                                        "of the clock, instead of every measurement (about once a second)")
+        self.act_drift_csv30.toggled.connect(self._set_drift_csv30)
         self.act_spur_make = self.settings_menu.addAction("Make spur map (144-148 MHz)...")
         self.act_spur_make.triggered.connect(lambda _=False: self._make_spur_map())
         self.act_spur_show = self.settings_menu.addAction("Show spur map...")
@@ -651,7 +684,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.popout.closed.connect(self.dock_back)
         self.popped = False             # True while the history lives in the popout window
 
-        self.stats_win = StatsWindow(lambda: (self.stats, self.stats_mode), clear_fn=self._clear_stats)
+        self.stats_win = StatsWindow(lambda: (self.stats, self.stats_mode), clear_fn=self._clear_stats,
+                                    hours_fn=self._stats_hours)
         self.decode_pane.btn_stats.clicked.connect(self.show_stats)
         self.wwv_win = WwvStatsWindow(capture_fn=self.save_wwv_capture,
                                       onset_log_fn=self.set_onset_log)
@@ -665,6 +699,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._configure(settle=False)
         self._refresh()
+        self._sync_nfft_menu()
 
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -799,12 +834,14 @@ class MainWindow(QtWidgets.QMainWindow):
             mode = "WWV"
         elif self.track_on:
             mode = "Track"
+        elif self.drift is not None:
+            mode = "Drift"
         elif self.fsk is not None:
             mode = "FSK16"
         else:
             mode = self.mode or "Off"
         return {
-            "frequency_mhz": round(self.tune_hz / 1e6, 6),
+            "frequency_mhz": round(self._dial_hz() / 1e6, 6),
             "center_mhz": round((self.tune_hz + self.disp_off) / 1e6, 6),
             "span_khz": round(self.span_hz / 1e3, 6),
             "band": self.band_box.currentText(),
@@ -823,7 +860,10 @@ class MainWindow(QtWidgets.QMainWindow):
             "direct_q": self.act_dsq.isChecked() if self.act_dsq.isEnabled() else None,
             "iq_pre_s": self.iq_pre_s,
             "iq_post_s": self.iq_post_s,
-            "fft_size": self.an.nfft,
+            "fft_size": getattr(self, "fft_user", self.an.nfft),    # the user's choice, not the spur map's
+            "spur_subtract": self.spur_sub_on,
+            "drift_follow": self.follow_on,
+            "drift_csv_30s": self.drift_csv_30,
         }
 
     def save_settings(self):
@@ -853,8 +893,17 @@ class MainWindow(QtWidgets.QMainWindow):
         wwv = get("wwv_mhz", (int, float))
         if mode == "WWV" and wwv is not None:
             self._enter_wwv(float(wwv))
-        elif mode in ("CW", "FM", "FSK16", "Track", "FT8", "FT4", "Off"):
+        elif mode in ("CW", "FM", "FSK16", "Track", "Drift", "FT8", "FT4", "Off"):
             self._on_mode_action(mode)
+        spur = get("spur_subtract", bool)
+        if spur is not None and spur != self.spur_sub_on and (not spur or self.spur_meta is not None):
+            self.act_spur_sub.setChecked(spur)              # off: the saved FFT size applies again
+        csv30 = get("drift_csv_30s", bool)
+        if csv30 is not None:
+            self.act_drift_csv30.setChecked(csv30)
+        follow = get("drift_follow", bool)
+        if follow is not None:
+            self._set_follow(follow)
         peak = get("peak_avg", str)
         if peak is not None and self.blue_box.findData(peak) >= 0:
             self.blue_box.setCurrentIndex(self.blue_box.findData(peak))
@@ -901,6 +950,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.popout.close()             # re-docks the pane if it was popped out; harmless otherwise
         self.stats_win.close()
         self.wwv_win.close()
+        if self.drift_win is not None:
+            self.drift_win.close()
+        if self.drift_file is not None:
+            self.drift_file.close()
         self.close()
         QtWidgets.QApplication.quit()
 
@@ -979,9 +1032,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.row_s = self.an.row_s
             self.cfg_version += 1
         if self.tune_place == "centre":
-            self.disp_off = 0           # every window change passes through here, so the placement is kept
+            self.disp_off = self.dial_off       # every window change passes through here, so the placement is kept
         elif self.tune_place == "left":
-            self.disp_off = round(self.span_hz / 2)     # the window starts at the tuned frequency
+            self.disp_off = self.dial_off + round(self.span_hz / 2)     # the window starts at the dial
         self._flush_tracks()            # a new frequency axis ends any transmission in progress
         self.spec_y = None              # refit the spectrum axis to the new span
         half = self.rate / 2
@@ -997,7 +1050,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _update_tune_mark(self):
         (x0, x1), (y0, y1) = self.spec.viewRange()
-        self.tune_mark.setData([self.tune_hz / 1e3], [y1 - 0.03 * (y1 - y0)])
+        self.tune_mark.setData([self._dial_hz() / 1e3], [y1 - 0.03 * (y1 - y0)])
 
     def _set_tune_place(self, place):
         self.tune_place = place
@@ -1006,13 +1059,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh()
         self.msg.setText("")
 
-    def _refresh(self):
-        self.off_axis.tune_hz = float(self.tune_hz)     # audio offset is measured from the dial
+    def _dial_hz(self):
+        """The dial: the hardware tuning, plus any software offset added by Drift > Follow."""
+        return self.tune_hz + self.dial_off
+
+    def _refresh_axes(self):
+        """Axes, dial and status line for the current window, without touching the waterfall buffer."""
+        dial = self._dial_hz()
+        self.off_axis.tune_hz = float(dial)             # audio offset is measured from the dial
         self.off_axis.picture = None
+        self.off_axis.update()
         self.spec.setXRange(self.f0, self.f1, padding=0)
         self.wf_plot.setXRange(self.f0, self.f1, padding=0)
-        self.freq_entry.set_hz(self.tune_hz)
-        self.setWindowTitle(f"drec1  {self.radio.name}  {self.tune_hz / 1e6:.6f} MHz")
+        self.freq_entry.set_hz(int(round(dial)))
+        self.setWindowTitle(f"drec1  {self.radio.name}  {dial / 1e6:.6f} MHz")
         clipped = self.span_hz > FT8_AUDIO_MAX_SPAN
         self.status.setText(
             f"{self.rate / 1e3:.0f} kS/s   FFT {self.an.nfft} "
@@ -1020,6 +1080,9 @@ class MainWindow(QtWidgets.QMainWindow):
             f"{'LOW-IF' if self.low_if else 'zero-IF'}   "
             f"Decode {self.f0:.3f}-{self.f1:.3f} kHz"
             + (" (3.8 kHz max)" if clipped else ""))
+
+    def _refresh(self):
+        self._refresh_axes()
         if self.rows:
             self._realloc(self.rows)
         if self.wwv_on:
@@ -1055,8 +1118,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._enter_track()
             self._select_mode_box("Track")
             return
+        if name == "Drift":
+            self._enter_drift()
+            self._select_mode_box("Drift")
+            return
         if self.track_on:
             self._leave_track()
+        if self.drift is not None:
+            self._leave_drift()
         if self.wwv_on:
             self._leave_wwv()
         if self.fsk is not None:
@@ -1095,10 +1164,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.mode = mode
         self._clear_slot_counts()
         self._set_count_strip(mode is not None)
+        self._stats_clock(False)
         if mode is not None and mode != self.stats_mode:    # Stats cover one mode at a time
             self.stats = {}
             self.stats_mode = mode
+            self.stats_secs = 0.0
             self.stats_win.mark_dirty()
+        self._stats_clock(mode is not None and not self.paused)
         self.cfg_version += 1           # a slot in progress under the old mode is skipped
         self.cur_slot = None            # slot boundaries follow the new cycle length
         self.decode_times.clear()
@@ -1123,6 +1195,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.msg.setText("Tuning failed")
             return False
         self.tune_hz = tune
+        self.dial_off = 0.0
         self.levels = self.fixed_levels     # new band: re-learn the colour range from its first rows
         self.disp_off = round((lo_khz + hi_khz) / 2 * 1e3) - tune
         self.span_hz = (hi_khz - lo_khz) * 1e3
@@ -1187,12 +1260,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rate_label.setText(f"   {name} rate: {n * 3600 / span:.0f}/h ({basis})")
 
     def tune_to(self, hz):
-        self.retune(hz - self.tune_hz)
+        self.retune(hz - self._dial_hz())
 
     def _on_blue_mode(self, _idx):
         self.blue_mode = self.blue_box.currentData()
         self.an.skip_tx = self.blue_mode == "txskip"
-        self.spec.plotItem.legend.getLabel(self.spec_avg_curve).setText(self.blue_box.currentText())
+        legend = self.spec.plotItem.legend
+        if self.blue_mode == "off":
+            # hidden, and out of the legend; the hover readout snaps to the yellow trace instead
+            self.spec_avg_curve.setVisible(False)
+            if legend.getLabel(self.spec_avg_curve) is not None:
+                legend.removeItem(self.spec_avg_curve)
+            self.spec_y = None
+        else:
+            self.spec_avg_curve.setVisible(True)
+            if legend.getLabel(self.spec_avg_curve) is None:
+                legend.addItem(self.spec_avg_curve, self.blue_box.currentText())
+            else:
+                legend.getLabel(self.spec_avg_curve).setText(self.blue_box.currentText())
         if self.an.skip_tx:
             self._enter_tx_mode()
         else:
@@ -1204,6 +1289,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._leave_fsk()
         if self.track_on:
             self._leave_track()
+        if self.drift is not None:
+            self._leave_drift()
         if self.wwv_on:
             self._leave_wwv()
         if self.cw_on:
@@ -1229,6 +1316,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _enter_track(self):
         if self.track_on:
             return
+        if self.drift is not None:
+            self._leave_drift()
         if self.fsk is not None:
             self._leave_fsk()
         if self.cw_on:
@@ -1266,6 +1355,185 @@ class MainWindow(QtWidgets.QMainWindow):
         self.decode_dock.setWindowTitle("Decodes")
         self.popout.setWindowTitle("Decodes")
         self._update_rate()
+
+    # ---- Drift mode: frequency and drift rate of one dominant carrier
+    def _enter_drift(self):
+        if self.drift is not None:
+            self._show_drift_window()
+            return
+        if self.track_on:
+            self._leave_track()
+        if self.fsk is not None:
+            self._leave_fsk()
+        if self.cw_on:
+            self._leave_cw()
+        if self.wwv_on:
+            self._leave_wwv()
+        if self.an.skip_tx:
+            self.blue_box.setCurrentIndex(self.blue_box.findData("peak"))
+        self._set_mode(None)
+        self.drift = DriftTracker(self.ring, self.rate)
+        self.drift_min = None
+        self.drift_lvl.clear()
+        self.drift_mark = None
+        self.drift_prev_row = None
+        path = os.path.join(os.getcwd(), datetime.now().strftime("drift_%Y%m%d_%H%M%S.csv"))
+        self.drift_file, self.drift_writer = None, None
+        try:
+            self.drift_file = open(path, "w", newline="")
+            self.drift_writer = csv.writer(self.drift_file)
+            self.drift_writer.writerow(DRIFT_CSV_FIELDS)
+        except OSError as e:
+            self.msg.setText(f"Drift CSV not written: {e}")
+        self.decode_dock.setWindowTitle("Drift log")
+        self.popout.setWindowTitle("Drift log")
+        self._select_mode_box("Drift")
+        self.rate_label.setText("")
+        self.tx_label.setText(f"Drift: waiting for a peak {DRIFT_MARGIN_DB:.0f} dB above the rest")
+        self._show_drift_window()
+
+    def _leave_drift(self):
+        self.drift = None
+        if self.dial_off != 0.0:
+            # other modes take the hardware tuning as the dial: retune the radio to where Follow left the dial
+            self.retune(0)
+        if self.drift_file is not None:
+            self.drift_file.close()
+        self.drift_file, self.drift_writer = None, None
+        self.tx_label.setText("")
+        self.decode_dock.setWindowTitle("Decodes")
+        self.popout.setWindowTitle("Decodes")
+        self._update_rate()
+
+    def _show_drift_window(self):
+        if self.drift_win is None:
+            self.drift_win = DriftWindow(clear_fn=self._clear_drift, follow_fn=self._set_follow)
+            self.drift_win.set_follow(self.follow_on)
+        self.drift_win.show()
+        self.drift_win.raise_()
+
+    def _follow(self, f_hz):
+        """Drift > Follow: if the carrier is not in the centre display column, move the window, dial and
+        audio in whole columns so it is (one column per measurement while drifting). The waterfall's old rows
+        and the averaged traces (15 s average, peak hold, background) stay in their columns, so the carrier
+        stays centred in all of them. The radio is retuned only
+        when the window would come near the edge of the receiver's bandwidth."""
+        x = self.an.freq_khz
+        if x is None or len(x) < 3:
+            return
+        col_hz = (float(x[1]) - float(x[0])) * 1e3
+        k = int(round((f_hz - float(x[0]) * 1e3) / col_hz)) - len(x) // 2
+        if k == 0:
+            return
+        step = k * col_hz
+        half = self.span_hz / 2
+        if abs(self.disp_off + step) + half > FOLLOW_EDGE * self.rate / 2 or not self.an.shift_cols(k, carry=False):
+            # last resort: retune the radio to the dial, which restarts the display
+            self.retune(step)
+            self.msg.setText("Follow: radio retuned (window reached the edge of the receiver's bandwidth)")
+            return
+        self.disp_off += step
+        self.dial_off += step
+        self.f0 = float(self.an.freq_khz[0])
+        self.f1 = float(self.an.freq_khz[-1])
+        self._refresh_axes()
+        self.dirty = True               # the image is re-placed at the new f0..f1 with its rows unchanged
+
+    def _set_drift_csv30(self, on):
+        self.drift_csv_30 = bool(on)
+        self.drift_mark = None
+        self.drift_prev_row = None
+
+    def _drift_csv_row(self, t, row):
+        """Write a measurement's CSV row: every one, or with 'one row per 30 s' only the one nearest each
+        :00 and :30 mark (within DRIFT_CSV_TOL_S; a mark with no measurement that close is skipped)."""
+        if not self.drift_csv_30:
+            self.drift_writer.writerow(row)
+            return
+        if self.drift_mark is None:
+            self.drift_mark = math.ceil(t / DRIFT_CSV_STEP_S) * DRIFT_CSV_STEP_S
+        if t < self.drift_mark:
+            self.drift_prev_row = (t, row)
+            return
+        best = (t, row)
+        prev = self.drift_prev_row
+        if prev is not None and self.drift_mark - prev[0] < t - self.drift_mark:
+            best = prev
+        if abs(best[0] - self.drift_mark) <= DRIFT_CSV_TOL_S:
+            self.drift_writer.writerow(best[1])
+        self.drift_mark = (math.floor(t / DRIFT_CSV_STEP_S) + 1) * DRIFT_CSV_STEP_S
+        self.drift_prev_row = (t, row)
+
+    def _set_follow(self, on):
+        """Drift > Follow on or off. The same setting is shown in the Mode menu, the decodes bar and the
+        Drift window; both are kept in step."""
+        self.follow_on = bool(on)
+        self.act_follow.blockSignals(True)
+        self.act_follow.setChecked(self.follow_on)
+        self.act_follow.blockSignals(False)
+        if self.drift_win is not None:
+            self.drift_win.set_follow(self.follow_on)
+        if self.drift is not None:
+            self.msg.setText("Drift: following the carrier" if self.follow_on
+                             else "Drift: not following; the window stays where it is")
+
+    def _clear_drift(self):
+        if self.drift is not None:
+            self.drift.clear()
+        self.drift_lvl.clear()
+
+    def _drift_tick(self):
+        """Once per display tick: check the 15 s average for a dominant peak, measure, log and show."""
+        dr = self.drift
+        peak = dominant_peak(self.an.freq_khz, self.an.ema_long)
+        new = dr.process(self.tune_hz, peak)
+        snr = carrier_snr_db(self.an.ema_long) if new else None
+        for t, _f, c_db in new:
+            self.drift_lvl.append((t, 10.0 ** (c_db / 10.0), None if snr is None else 10.0 ** (snr / 10.0)))
+        while self.drift_lvl and self.drift_lvl[0][0] < time.time() - DRIFT_LINE_S:
+            self.drift_lvl.popleft()
+        if new and self.follow_on and dr.state == "tracking":
+            self._follow(new[-1][1])
+        if new and self.drift_writer is not None:
+            fit = dr.rate_fit()
+            rate = "" if fit is None else f"{fit[0]:.4f}"
+            margin = "" if dr.margin_db is None else f"{dr.margin_db:.1f}"
+            snr_txt = "" if snr is None else f"{snr:.1f}"
+            for t, f, c_db in new:
+                utc = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t)) + f"{t % 1.0:.3f}"[1:]
+                self._drift_csv_row(t, [utc, f"{t:.3f}", f"{f:.4f}", rate, margin, f"{c_db:.2f}", snr_txt])
+            self.drift_file.flush()
+        now = time.time()
+        if not new and now - self.drift_shown < 0.5:
+            return
+        self.drift_shown = now
+        fit = dr.rate_fit(now)
+        if dr.state != "tracking":
+            m = "--" if dr.margin_db is None else f"{dr.margin_db:.1f}"
+            text = f"Drift: waiting for a peak {DRIFT_MARGIN_DB:.0f} dB above the rest (now {m} dB)"
+        elif fit is None:
+            f_now = f"{dr.points[-1][1] / 1e6:.6f} MHz" if dr.points else "--"
+            text = f"Drift: {f_now}   rate: collecting ({dr.margin_db:.1f} dB margin)"
+        else:
+            rate, f_end, rms, n, span = fit
+            text = (f"Drift: {f_end / 1e6:.6f} MHz   {rate:+.3f} Hz/min   "
+                    f"(last {span:.0f} s, {n} pts, rms {rms * 1e3:.1f} mHz, margin {dr.margin_db:.1f} dB)")
+        self.tx_label.setText(text)
+        if self.drift_win is not None:
+            self.drift_win.set_readout(text[len("Drift: "):])
+            self.drift_win.update_from(dr.points, fit)
+        minute = int(now // 60)
+        if fit is not None and dr.state == "tracking" and minute != self.drift_min:
+            self.drift_min = minute
+            rate, f_end, rms, n, span = fit
+            pw = [v[1] for v in self.drift_lvl]
+            sn = [v[2] for v in self.drift_lvl if v[2] is not None]
+            c_txt = f"{10.0 * math.log10(sum(pw) / len(pw)):6.1f} dBFS" if pw else "    -- dBFS"
+            s_txt = f"SNR {10.0 * math.log10(sum(sn) / len(sn)):5.1f} dB" if sn else "SNR   -- dB"
+            line = (f"{time.strftime('%H:%M:%S', time.gmtime(now))}  {f_end / 1e6:.6f} MHz  "
+                    f"{rate:+.3f} Hz/min  rms {rms * 1e3:.1f} mHz  {n} pts / {span:.0f} s  "
+                    f"carrier {c_txt}  {s_txt}")
+            self.decode_pane.append(line, False)
 
     def _flush_tracks(self):
         if self.trk is not None:
@@ -1309,6 +1577,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return False
         if self.track_on:
             self._leave_track()
+        if self.drift is not None:
+            self._leave_drift()
         if self.wwv_on:
             self._leave_wwv()
         if self.cw_on:
@@ -1356,6 +1626,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._leave_fsk()
         if self.track_on:
             self._leave_track()
+        if self.drift is not None:
+            self._leave_drift()
         if self.an.skip_tx:
             self.blue_box.setCurrentIndex(self.blue_box.findData("peak"))
         self._set_mode(None)
@@ -1418,6 +1690,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._leave_fsk()
         if self.track_on:
             self._leave_track()
+        if self.drift is not None:
+            self._leave_drift()
         if self.cw_on:
             self._leave_cw()
         if self.an.skip_tx:
@@ -1505,8 +1779,27 @@ class MainWindow(QtWidgets.QMainWindow):
             view.clear()
 
     def _clear_stats(self):
-        """Clear button on the FT8 stats window: start the per-callsign totals again."""
+        """Clear button on the FT8 stats window: start the per-callsign totals and the hours again."""
         self.stats = {}
+        self.stats_secs = 0.0
+        if self.stats_run_t0 is not None:
+            self.stats_run_t0 = time.time()
+
+    def _stats_hours(self):
+        """Hours spent in the stats mode (FT8 or FT4) this run, not counting time in other modes or paused."""
+        secs = self.stats_secs
+        if self.stats_run_t0 is not None:
+            secs += time.time() - self.stats_run_t0
+        return secs / 3600.0
+
+    def _stats_clock(self, running):
+        """Stop or start the stats-mode hours clock."""
+        now = time.time()
+        if self.stats_run_t0 is not None:
+            self.stats_secs += now - self.stats_run_t0
+            self.stats_run_t0 = None
+        if running:
+            self.stats_run_t0 = now
 
     def _set_direct_q(self, on):
         if not self.radio.set_direct_input(on):
@@ -1705,6 +1998,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_nfft_action(self, n):
         """The waterfall and the background average start again. Frequency, span, band and mode are kept."""
         self.fft_user = n
+        if self._spur_applied() and n != SPUR_NFFT:
+            # the spur map only fits its own FFT size: the new size wins and subtraction goes off
+            self.spur_sub_on = False
+            self._set_spur_checked(False)
+            self._push_spur()
+            self.msg.setText(f"FFT {n}: spur map subtraction turned off (the map needs FFT {SPUR_NFFT})")
         if n == self.an.nfft:
             return
         self.an.set_nfft(n)
@@ -1733,6 +2032,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.aud is not None:
             self._iq_log(self.aud.restart("receiver stopped" if on else "receiver restarted"))
         self.paused = on
+        self._stats_clock(not on and self.mode is not None)     # paused time does not count as hours
         self.btn_pause.setText("Resume" if on else "Pause")
         if on:
             self.radio.stop()
@@ -1747,6 +2047,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.msg.setText("Receiver restart failed")
 
     def _reset_peak(self):
+        if self.blue_mode == "off":
+            return
         if self.blue_mode == "avg":
             # restart the 15 s average from the live trace, shown at once even if paused
             self.an.restart_average()
@@ -1840,7 +2142,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._push_spur()
         self._configure(settle=False)
         self._refresh()
-        self.msg.setText("Spur map subtracted from the display" if on else "Spur map not subtracted")
+        self._sync_nfft_menu()
+        self.msg.setText(f"Spur map subtracted from the display (FFT {SPUR_NFFT})" if on
+                         else f"Spur map not subtracted (FFT {self.fft_user})")
+
+    def _sync_nfft_menu(self):
+        """Tick the FFT size in force: the spur map's while it is subtracted, otherwise the user's choice."""
+        n = SPUR_NFFT if self._spur_applied() else getattr(self, "fft_user", self.an.nfft)
+        a = self.nfft_actions.get(n)
+        if a is not None:
+            a.setChecked(True)
 
     def _spur_tune(self, hz):
         return bool(self.radio.can_tune(hz) and self.radio.set_freq(hz))
@@ -1898,7 +2209,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return "Scanning needs a spur map made at this sample rate: make a new one"
         if self.spur_sweep is not None:
             return "Wait for the spur map sweep to finish"
-        if self.mode is not None or self.track_on or self.cw_on or self.wwv_on or self.fsk is not None:
+        if self.mode is not None or self.track_on or self.drift is not None or self.cw_on or self.wwv_on or self.fsk is not None:
             return "Scanning needs decoding off: turn off the decode mode first"
         ratio = self.rate / AUD_RATE
         if abs(ratio - round(ratio)) > 1e-9:
@@ -2164,17 +2475,21 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---- control callbacks
     def retune(self, delta_hz):
+        """Move the dial by delta_hz. A software dial offset left by Drift > Follow is folded into the
+        hardware tuning here, and the display window keeps its place relative to the dial."""
         if self._scanning():
             self.msg.setText("A scan is running: turn it off in Settings to tune by hand")
             return
-        new = self.tune_hz + delta_hz
+        new = int(round(self.tune_hz + self.dial_off + delta_hz))
         if not self.radio.can_tune(new):
             self.msg.setText(f"Out of tuning range ({self.radio.range_label})")
             return
         if not self.radio.set_freq(new):
             self.msg.setText("Tuning failed")
             return
+        self.disp_off -= new - self.tune_hz - delta_hz      # the window moves by delta_hz, as the dial does
         self.tune_hz = new
+        self.dial_off = 0.0
         self.manual_tuned = True
         self.cfg_version += 1
         self._configure(settle=True)
@@ -2206,12 +2521,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.msg.setText("Save failed")
 
     def save_trace_csv(self):
-        """Save the blue trace as currently displayed (15 s average or peak hold) as a CSV file."""
-        x, y = self.spec_avg_curve.getData()
+        """Save the blue trace as currently displayed (15 s average or peak hold) as a CSV file.
+        With the blue trace off, the live (yellow) trace is saved."""
+        curve = self.spec_curve if self.blue_mode == "off" else self.spec_avg_curve
+        x, y = curve.getData()
         if x is None or y is None or len(x) == 0:
             self.msg.setText("No trace to save yet")
             return
-        kind = "avg" if self.blue_mode == "avg" else "peak"
+        kind = {"avg": "avg", "off": "live"}.get(self.blue_mode, "peak")
         unit = "power" if self.an.raw else "snr"
         path = os.path.join(os.getcwd(), datetime.now().strftime(f"drec1_{kind}_%Y%m%d_%H%M%S.csv"))
         try:
@@ -2289,7 +2606,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_spec_hover(self, scene_pos):
         vb = self.spec.getViewBox()
-        x_data, y_data = self.spec_avg_curve.getData()
+        curve = self.spec_curve if self.blue_mode == "off" else self.spec_avg_curve   # snap to the visible trace
+        x_data, y_data = curve.getData()
         if (x_data is None or len(x_data) == 0 or y_data is None
                 or not vb.sceneBoundingRect().contains(scene_pos)):
             self._hide_spec_readout()
@@ -2691,13 +3009,13 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             rows_db, spec_db = self.an.process()
         if self.monitor is not None:
-            if self.mode is not None or self.track_on or self.cw_on or self.wwv_on or self.fsk is not None:
+            if self.mode is not None or self.track_on or self.drift is not None or self.cw_on or self.wwv_on or self.fsk is not None:
                 self._stop_monitor("monitor stopped: a decode mode was turned on")
             else:
                 self.monitor.process()
                 self._monitor_status()
         if self.chscan is not None:
-            if self.mode is not None or self.track_on or self.cw_on or self.wwv_on or self.fsk is not None:
+            if self.mode is not None or self.track_on or self.drift is not None or self.cw_on or self.wwv_on or self.fsk is not None:
                 self._stop_chscan("channel scan stopped: a decode mode was turned on")
             else:
                 self.chscan.process()
@@ -2710,6 +3028,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._update_wf_clock()
         if self.track_on and self.trk is not None and rows_db is not None:
             self._feed_track(rows_db)
+        if self.drift is not None:
+            self._drift_tick()
         if self.wwv_on and self.wwv is not None:
             for rec in self.wwv.process():
                 self._on_wwv_minute(rec)
@@ -2725,6 +3045,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.tune_hz != self._spk_tune:      # a retune moves the signal: restart the stream position
                 self._spk_tune = self.tune_hz
                 self.speaker.reset()
+            self.speaker.offset_hz = float(self.dial_off)     # Drift > Follow: audio stays on the dial
             self.speaker.process()
         if self.fsk is not None:
             frames, msgs = self.fsk.process()
@@ -2770,7 +3091,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
             self.spec_curve.setData(self.an.freq_khz, spec_db)
             self._update_spur_marks()
-            blue = self.an.peak_db if self.blue_mode in ("peak", "txskip") else self.an.spec_avg_db
+            if self.blue_mode == "off":
+                blue = None
+            elif self.blue_mode in ("peak", "txskip"):
+                blue = self.an.peak_db
+            else:
+                blue = self.an.spec_avg_db
             if blue is not None:
                 self.spec_avg_curve.setData(self.an.freq_khz, blue)
             if self.an.raw:

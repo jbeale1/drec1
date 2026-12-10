@@ -78,6 +78,7 @@ class Analyzer:
 
     def configure(self, tune_hz, lo_off, hi_off, settle_s=0.0):
         """Set the displayed bins (offsets from tuning, Hz) and reset averaging."""
+        self.tune_hz = tune_hz
         self.keep = (self.freqs >= lo_off) & (self.freqs <= hi_off)
         nb = int(self.keep.sum())
         self.group = max(1, int(np.ceil(nb / MAX_DISPLAY_COLS)))
@@ -96,6 +97,46 @@ class Analyzer:
             self.next_pos = None
         self.spur_sub = self._spur_sub(tune_hz)
         self.spur_marks = self._spur_marks()
+
+    @staticmethod
+    def _shifted(a, k):
+        """a moved k columns toward lower index (k > 0: the window moves up in frequency). The columns
+        that come into view take the value of the nearest edge column."""
+        if a is None or k == 0:
+            return a
+        out = np.empty_like(a)
+        if k > 0:
+            out[:-k] = a[k:]
+            out[-k:] = a[-1]
+        else:
+            out[-k:] = a[:k]
+            out[:-k] = a[0]
+        return out
+
+    def shift_cols(self, k, carry=True):
+        """Move the displayed window by k whole display columns without resetting anything, so a slowly
+        drifting signal can be followed. With carry, the averages, background and peak hold move with the
+        window and stay in step with absolute frequency; without it they stay in their columns, so they are
+        locked to the followed signal like the waterfall. Returns False, changing nothing, if the window would
+        leave the receiver's bandwidth."""
+        if self.keep is None or k == 0:
+            return True
+        idx = np.flatnonzero(self.keep) + k * self.group
+        if idx[0] < 0 or idx[-1] >= len(self.keep):
+            return False
+        if abs(k) >= len(self.freq_khz):
+            return False
+        keep = np.zeros_like(self.keep)
+        keep[idx] = True
+        self.keep = keep
+        self.freq_khz = self.reduce((self.tune_hz + self.freqs[self.keep]) / 1e3)
+        if carry:
+            for name in ("ema", "ema_long", "bg", "gated_s", "peak_db", "spec_avg_db"):
+                setattr(self, name, self._shifted(getattr(self, name), k))
+        self.tx = TxDetector(self.freq_khz, self.row_s)
+        self.spur_sub = self._spur_sub(self.tune_hz)
+        self.spur_marks = self._spur_marks()
+        return True
 
     def set_spur(self, lines, lo_hz, df):
         """Apply a spur map: linear power on a grid of df Hz starting at lo_hz. None stops subtraction.

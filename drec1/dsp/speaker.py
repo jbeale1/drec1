@@ -47,6 +47,8 @@ class Speaker:
         self.out = deque()                          # float32 blocks waiting for the output callback
         self._buffered = 0
         self._hist = np.zeros(0, dtype=np.complex128)
+        self.offset_hz = 0.0                        # demodulate this far from the tuned frequency
+        self._mix_cyc = 0.0                         # mixer phase, cycles: kept across calls so a change is smooth
         self._design()
         self.reset()
 
@@ -100,6 +102,10 @@ class Speaker:
             self.pos = total
             return
         self.pos += n
+        if self.offset_hz != 0.0:
+            cyc = self._mix_cyc + self.offset_hz * np.arange(n) / self.rate
+            self._mix_cyc = float((self._mix_cyc + self.offset_hz * n / self.rate) % 1.0)
+            x = x * np.exp(-2j * np.pi * (cyc % 1.0))
         y, self._zi = ssig.lfilter(self.h, 1.0, x, zi=self._zi)
         y = y[::self.dec]
         self._hist = np.concatenate((self._hist, y))[-STATUS_N:]

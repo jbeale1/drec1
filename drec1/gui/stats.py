@@ -23,13 +23,14 @@ class StatsWindow(QtWidgets.QWidget):
 
     COLUMNS = ["Call", "First (UTC)", "Last (UTC)", "Total", "CQ", "2way",
                "Min dB", "Max dB", "Avg dB", "Grid", "Distance (mi)"]
-    SUMMARY = ["Decodes", "Calls", "CQs", "2-way"]
+    SUMMARY = ["Decodes", "Calls", "CQs", "2-way", "Hours"]
     TITLE_FG = QtGui.QColor(190, 190, 190)     # header titles: bold, but not full white
 
-    def __init__(self, source, clear_fn=None):
+    def __init__(self, source, clear_fn=None, hours_fn=None):
         super().__init__(None, QtCore.Qt.Window)
         self.source = source            # callable returning (stats dict, mode)
         self.clear_fn = clear_fn        # empties the owner's stats; the table is rebuilt after it
+        self.hours_fn = hours_fn        # hours spent in the decode mode this run (clock stops outside it)
         self.setWindowTitle("FT8 stats")
         self.resize(860, 480)
         self.table = QtWidgets.QTableWidget(0, len(self.COLUMNS))
@@ -108,6 +109,12 @@ class StatsWindow(QtWidgets.QWidget):
     def _refresh_if_due(self):
         if self.dirty and self.isVisible():
             self.rebuild()
+        elif self.isVisible():
+            self._show_hours()          # the hours advance between decodes too
+
+    def _show_hours(self):
+        hours = self.hours_fn() if self.hours_fn is not None else 0.0
+        self.summary_vals["Hours"].setText(f"{hours:.1f}")
 
     def _mark_sort_column(self, col, order):
         """Highlight the sorted column's title instead of drawing a sort arrow, which would not fit."""
@@ -160,6 +167,7 @@ class StatsWindow(QtWidgets.QWidget):
         }
         for name, value in totals.items():
             self.summary_vals[name].setText(f"{value:,}")
+        self._show_hours()
         self.table.resizeColumnsToContents()
         self.table.setSortingEnabled(True)
         self.table.horizontalHeader().setSortIndicatorShown(False)   # re-enabling sorting turns it on
